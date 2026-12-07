@@ -173,123 +173,27 @@
   let dom = {};
 
   // ==================== 数据查询（全部走预建索引） ====================
-  // 索引在 absorb/init 时一次性重建（O(N) 单遍），之后所有渲染路径只做 O(1) 查表：
-  // - byId/folderById/childrenOf：id 直查与文件夹树
-  // - counts/starDocs/recentDocs/unfiledDocs：侧栏四个视图的计数与列表
-  // - docsByFolder：文件夹视图计数（配合 scopeCache 免每次 BFS）
-  // - tagCounts：标签云（名称+计数）
-  // - scopeCache：folderId → 子孙 id Set（懒建，absorb 时整体作废）
-  // - haystacks：docId → 预拼好的小写检索串（搜索用，见 matchesQuery）
-  function buildIndex(lib) {
-    const byId = new Map();
-    const folderById = new Map();
-    const childrenOf = new Map(); // (parentId|null) → folder[]（已按名称排序）
-    const docsByFolder = new Map(); // folderId → doc[]
-    const tagCounts = new Map(); // lowerTag → { name, count }
-    const counts = { all: lib.docs.length, star: 0, recent: 0, unfiled: 0 };
-    const starDocs = [];
-    const recentDocs = [];
-    const unfiledDocs = [];
-    const haystacks = new Map();
-    const tagsLower = new Map(); // docId → Set(小写标签)，标签筛选免每次现建 Set
+  // 索引结构见 src/library-index.js（纯数据、可单测）：
+  // byId / folderById / childrenOf / docsByFolder / tagCounts / counts /
+  // starDocs / recentDocs / unfiledDocs / haystacks / tagsLower / scopeCache。
+  // absorb/init 时构建一次，单文档变化时增量维护（detach + attach），
+  // 侧栏、文件夹树、标签云、搜索全部只做 O(1) 查表。
+  const LibIndex = window.LibraryIndex;
 
-    for (const folder of lib.folders) {
-      folderById.set(folder.id, folder);
-      const pid = folder.parentId || null;
-      let siblings = childrenOf.get(pid);
-      if (!siblings) childrenOf.set(pid, (siblings = []));
-      siblings.push(folder);
-    }
-    for (const siblings of childrenOf.values()) {
-      siblings.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
-    }
+  let index = LibIndex.build(state.lib);
 
-    for (const doc of lib.docs) {
-      byId.set(doc.id, doc);
-      if (doc.star) {
-        counts.star += 1;
-        starDocs.push(doc);
-      }
-      if (doc.openedAt) {
-        counts.recent += 1;
-        recentDocs.push(doc);
-      }
-      if (!doc.folderId) {
-        counts.unfiled += 1;
-        unfiledDocs.push(doc);
-      } else {
-        let list = docsByFolder.get(doc.folderId);
-        if (!list) docsByFolder.set(doc.folderId, (list = []));
-        list.push(doc);
-      }
-      for (const tag of doc.tags) {
-        const key = tag.toLowerCase();
-        const entry = tagCounts.get(key) || { name: tag, count: 0 };
-        entry.count += 1;
-        tagCounts.set(key, entry);
-      }
-      // 每条文档只在重建索引时拼一次检索串（P1-2 搜索直接查表，不再逐击键全量拼串）
-      haystacks.set(doc.id, `${doc.title}\n${doc.url}\n${doc.note}\n${doc.tags.join(' ')}`.toLowerCase());
-      tagsLower.set(doc.id, new Set(doc.tags.map((tag) => tag.toLowerCase())));
-    }
-
-    return {
-      byId,
-      folderById,
-      childrenOf,
-      docsByFolder,
-      tagCounts,
-      counts,
-      starDocs,
-      recentDocs,
-      unfiledDocs,
-      haystacks,
-      tagsLower,
-      scopeCache: new Map(),
-    };
-  }
-
-  let index = buildIndex(state.lib);
+  const rebuildIndex = () => {
+    index = LibIndex.build(state.lib);
+  };
+  const indexDetach = (doc) => LibIndex.detach(index, doc);
+  const indexAttach = (doc) => LibIndex.attach(index, doc);
 
   const docsById = () => index.byId;
   const folderById = (id) => index.folderById.get(id) || null;
+  const childFolders = (parentId) => index.childrenOf.get(parentId || null) || [];
+  const folderScope = (folderId) => LibIndex.scopeOf(index, folderId);
+  const allTags = () => LibIndex.sortedTags(index);
 
-  function childFolders(parentId) {
-    return index.childrenOf.get(parentId || null) || [];
-  }
-
-  // 文件夹及其所有子孙的 id（父文件夹视图包含子文件夹内容）。
-  // 结果按 folderId 缓存；用 Set 判重（旧实现 frontier.includes 是 O(F²)）。
-  function folderScope(folderId) {
-    const cached = index.scopeCache.get(folderId);
-    if (cached) return cached;
-    const ids = new Set([folderId]);
-    let frontier = [folderId];
-    while (frontier.length) {
-      const next = [];
-      for (const id of frontier) {
-        for (const child of index.childrenOf.get(id) || []) {
-          if (!ids.has(child.id)) {
-            ids.add(child.id);
-            next.push(child.id);
-          }
-        }
-      }
-      frontier = next;
-    }
-    index.scopeCache.set(folderId, ids);
-    return ids;
-  }
-
-  function allTags() {
-    return [...index.tagCounts.values()].sort(
-      (a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-Hans-CN')
-    );
-  }
-
-  // 搜索：检索串在 buildIndex 时按文档拼好一次（haystacks），这里只做查表 + includes，
-  // 不再每条文档现拼 `title\nurl\nnote\ntags` 再 toLowerCase（旧实现每次击键 N 次临时字符串分配）。
-  // 中文按子串匹配（与旧行为完全一致），不需要分词；多个关键词之间是「同时包含」。
   function matchesQuery(doc, query) {
     if (!query) return true;
     const haystack = index.haystacks.get(doc.id);
@@ -1327,7 +1231,7 @@
       return;
     }
     state.lib = result;
-    index = buildIndex(result);
+    rebuildIndex();
     renderAll();
     hooks.onLibrary && hooks.onLibrary(result);
   }
@@ -1350,14 +1254,18 @@
     if (at === -1) {
       // 本地没有这条（理论上不该发生）：保守起见补进去并整体重排，保证界面正确
       state.lib.docs.unshift(doc);
-      index = buildIndex(state.lib);
+      indexAttach(doc);
       renderAll();
       return;
     }
     const wasVisible = listState.docs.some((d) => d.id === doc.id);
     const prev = state.lib.docs[at];
     state.lib.docs[at] = doc;
-    index = buildIndex(state.lib);
+    // 索引增量更新（O(字段数)），不再整库重建：这是星标/改备注/打开文档这类
+    // 高频操作的响应从"随库大小线性增长"变成常数的关键
+    index.counts.all -= 1;
+    indexDetach(prev);
+    indexAttach(doc);
 
     // 侧栏四个计数与底部统计节点极少，直接重绘；标签云只在标签真的变了时重建，
     // 文件夹树只在文档所属文件夹变了时重建（打开文档/改备注/加星都不碰这两块）。
@@ -1427,6 +1335,40 @@
     }
 
     card.replaceWith(docCard(doc));
+  }
+
+  // ==================== 星标：乐观更新 ====================
+  // 点击立即翻转卡片与侧栏计数（0 延迟反馈），IPC 结果回来后再以主进程数据为准；
+  // 失败则回滚并提示。并发点击用「每文档序号」防止旧请求的响应覆盖新状态。
+  const starSeq = new Map();
+
+  function toggleStar(doc) {
+    const at = state.lib.docs.findIndex((d) => d.id === doc.id);
+    if (at === -1) return;
+    const current = state.lib.docs[at];
+    const next = !current.star;
+    const seq = (starSeq.get(doc.id) || 0) + 1;
+    starSeq.set(doc.id, seq);
+
+    // 乐观落地：本地换成新对象（不原地改，便于回滚与比较）
+    applyDocDelta({ ...current, star: next });
+    hooks.onLibrary && hooks.onLibrary(state.lib);
+
+    window.api
+      .updateDoc(doc.id, { star: next })
+      .then((result) => {
+        // 期间又点了这颗星：以最后一次点击为准，丢弃旧响应
+        if (starSeq.get(doc.id) !== seq) return;
+        absorb(result);
+      })
+      .catch((err) => {
+        if (starSeq.get(doc.id) !== seq) return; // 后面还有一次点击，交给它处理
+        // 回滚到点击前的状态；如果这条已经被别处改过（例如删除），applyDocDelta 会兜底
+        const now = state.lib.docs.find((d) => d.id === doc.id);
+        if (now) applyDocDelta({ ...now, star: current.star });
+        hooks.onLibrary && hooks.onLibrary(state.lib);
+        toast(err.message, true);
+      });
   }
 
   // CSS.escape 的兜底（id 由主进程生成，只含字母数字下划线，但不要依赖这一点）
@@ -1520,7 +1462,7 @@
 
       switch (action.dataset.act) {
         case 'star':
-          window.api.updateDoc(doc.id, { star: !doc.star }).then(absorb).catch((err) => toast(err.message, true));
+          toggleStar(doc);
           break;
         case 'external':
           window.api.openExternal(doc.url).catch((err) => toast(err.message, true));
@@ -2240,7 +2182,7 @@
     try {
       const [lib, info] = await Promise.all([window.api.getLibrary(), window.api.getInfo()]);
       state.lib = lib;
-      index = buildIndex(lib);
+      rebuildIndex();
       state.info = info;
     } catch (err) {
       toast(`读取本地数据失败：${err.message}`, true);
