@@ -888,7 +888,16 @@ function wipePlaintextLibrary() {
 }
 
 // 拔盾 / 空闲 / 休眠 / 锁屏 → 自动锁定；锁定态下插入免 PIN 令牌 → 读取密钥等待确认
+//
+// 轮询周期：默认 1500ms。原来 500ms 是"应用挂在后台也每秒两次唤醒主进程"，
+// 而这条链上要判定的东西（令牌在不在、空闲多久）精度要求都是秒级：
+//   - 空闲锁阈值是分钟级（IDLE_MINUTES），1.5s 的误差无意义；
+//   - 拔盾自动锁最多迟 1.5s（安全语义不变：一旦发现立刻 doLock，pendingEnter 的
+//     空窗期回退逻辑原样保留）；
+//   - 锁定态插入令牌 -> 读密钥最多迟 1.5s，用户看到的是锁定页的读取动画。
+// 可用 DOCVAULT_POLL_MS 覆盖（调试/自动化测试需要更快时用）。
 function startVaultWatchers() {
+  const pollMs = Math.max(200, Number(process.env.DOCVAULT_POLL_MS) || 1500);
   setInterval(() => {
     if (!vault.isEnabled()) return;
     if (vault.isLocked()) {
@@ -920,7 +929,7 @@ function startVaultWatchers() {
     if (isIdleLock(powerMonitor.getSystemIdleTime(), IDLE_MINUTES)) {
       doLock(`空闲超过 ${IDLE_MINUTES} 分钟`);
     }
-  }, 500);
+  }, pollMs);
   powerMonitor.on('suspend', () => doLock('系统休眠'));
   powerMonitor.on('lock-screen', () => doLock('系统锁屏'));
 }

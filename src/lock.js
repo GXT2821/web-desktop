@@ -197,7 +197,10 @@
     dom.autoHint.textContent = message || '读取失败，请重新插入令牌或使用恢复码。';
   }
 
-  // ---------- 轮询：令牌在不在（400ms，只读元数据，不扫全盘） ----------
+  // ---------- 轮询：令牌在不在（只读元数据，不扫全盘） ----------
+  // 频率自适应：锁定页刚打开的头 30 秒用 400ms（用户正要插令牌，要"立刻"有反应），
+  // 之后退到 1500ms（页面长期挂着等人回来时不再高频唤醒）。
+  // 安全语义不变：轮询只负责"发现变化"，真正的校验/解锁仍走 IPC。
   async function poll() {
     if (mode !== 'unlock') return;
     try {
@@ -478,7 +481,17 @@
 
   dom.lockFoot.textContent = '数据已加密存储在本机 · 没有令牌与 PIN 无法读取';
   poll();
-  setInterval(poll, 400);
+  // 自调度轮询（不用 setInterval：周期要随停留时长变化）
+  const pollStartedAt = Date.now();
+  const nextPollMs = () => (Date.now() - pollStartedAt < 30_000 ? 400 : 1500);
+  const pollLoop = async () => {
+    try {
+      await poll();
+    } finally {
+      setTimeout(pollLoop, nextPollMs());
+    }
+  };
+  setTimeout(pollLoop, nextPollMs());
 
   // 就绪标记：自动化测试用它确认事件绑定已完成
   window.__lockReady = true;
