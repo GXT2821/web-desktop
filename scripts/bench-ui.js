@@ -274,15 +274,19 @@ async function main() {
   const starResult = await shell.evaluate(`(() => {
     const card = document.querySelector('.doc-card');
     if (!card) return Promise.resolve(null);
-    const star = card.querySelector('.doc-star');
-    const before = star.classList.contains('on');
+    const id = card.dataset.id;
+    const before = card.querySelector('.doc-star').classList.contains('on');
+    const target = !before;
     const t0 = performance.now();
-    star.click();
+    card.querySelector('.doc-star').click();
+    // 每次轮询重新按 id 找节点：旧实现是全量重绘（节点被整体替换），
+    // 增量实现是原地改 class。两种都要能测出来，否则基线会误判成"没有反馈"。
     return new Promise((resolve) => {
       const deadline = t0 + 5000;
       const tick = () => {
-        if (star.classList.contains('on') !== before) {
-          resolve({ ms: Math.round((performance.now() - t0) * 10) / 10, before, after: !before });
+        const fresh = document.querySelector('.doc-card[data-id="' + id + '"] .doc-star');
+        if (fresh && fresh.classList.contains('on') === target) {
+          resolve({ ms: Math.round((performance.now() - t0) * 10) / 10, before, after: target });
         } else if (performance.now() > deadline) {
           resolve({ ms: -1, timeout: true });
         } else {
@@ -328,6 +332,11 @@ async function main() {
   if (!starResult || starResult.ms < 0) failures.push('点星标后界面没有反馈');
   if (result.starPersisted !== seeded.starred + 1 && result.starPersisted !== seeded.starred - 1) {
     failures.push(`星标没有正确落库（期望 ${seeded.starred}±1，实际 ${result.starPersisted}）`);
+  }
+  // BENCH_NO_ASSERT=1：只打点不判定（用于在旧版本上取基线数字，旧版本本来就不满足新断言）
+  if (process.env.BENCH_NO_ASSERT === '1') {
+    log('已跳过自检（BENCH_NO_ASSERT=1）');
+    finish(0);
   }
   if (failures.length) {
     log(`自检失败：${failures.join('；')}`);
