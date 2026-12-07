@@ -702,3 +702,166 @@ test('deferSaves：cancelScheduledSave 丢弃未落盘变更（换库/重置语�
     assert.equal(store.saveStats.count, 0);
   });
 });
+
+// ---------- M1 回归：异步写在「复制备份 → 落盘」之间被 flush 接管 ----------
+//
+// 复核复现的缺陷：saveAsync 在 copyFile 之后、rename 之前不复查世代号，
+// 期间发生 flushSave()（锁定/退出/导入/停用/重置）时，在途的旧载荷会在 rename 时
+// 把刚 flush 下去的新数据盖掉（新数据只留在 .bak 里，等于丢一次用户操作）。
+//
+// 这里注入点选在 copyFile 的回调里：它执行完立刻同步调用 flushSave()，
+// 此时异步写的旧载荷已写好 tmp、备份已复制，正好是缺陷窗口。
+
+test('M1：copyFile 与 rename 之间发生 flush，旧载荷不得覆盖 flush 的新数据', async () => {
+  await withDeferredStore(async ({ file, store }) => {
+    // 先落一份基线：A
+    store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    store.flushSave();
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf-8')).docs.length, 1, '基线应有 1 条');
+    assert.equal(fs.existsSync(store.backupFile), false, '首次落盘不该有备份');
+
+    // 再改一次（A+B）并等异步写开始；
+    store.addDoc({ url: 'https://example.com/b', title: 'B' });
+
+    let injected = false;
+    const realCopyFile = fs.promises.copyFile;
+    fs.promises.copyFile = async (from, to, ...rest) => {
+      const result = await realCopyFile(from, to, ...rest);
+      // 异步写复制备份（目标是 .bak 的暂存位）之后、提交落盘之前
+      if (!injected && String(to).includes('.bak')) {
+        injected = true;
+        // 模拟锁定/退出前的 flush：这批数据比在途载荷更新
+        store.addDoc({ url: 'https://example.com/c', title: 'C' });
+        store.flushSave();
+      }
+      return result;
+    };
+
+    try {
+      await sleep(500); // 让防抖触发 → 异步写入 → 注入 flush → 提交段被作废
+    } finally {
+      fs.promises.copyFile = realCopyFile;
+    }
+
+    assert.equal(injected, true, '测试注入点必须真的被触发（否则用例没覆盖到竞态）');
+    assert.equal(store.saving, false, '异步写应当已结束');
+
+    // 关键断言 1：最终主文件是 flush 写下的数据（A+B+C），不是旧载荷（A+B）
+    const main = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    // addDoc 是 unshift：最新的排在前面
+    assert.deepEqual(
+      main.docs.map((d) => d.title),
+      ['C', 'B', 'A'],
+      '最终主文件必须包含 flush 写入的最新数据'
+    );
+
+    // 关键断言 2：.bak 仍是"上一次保存"（即 flush 之前的主文件 A）
+    const bak = JSON.parse(fs.readFileSync(store.backupFile, 'utf-8'));
+    assert.deepEqual(bak.docs.map((d) => d.title), ['A'], '.bak 应保留 flush 之前那一版');
+
+    // 关键断言 3：不残留 tmp / 暂存备份
+    const leftovers = fs.readdirSync(path.dirname(file)).filter((n) => n.endsWith('.tmp') || n.endsWith('.next'));
+    assert.deepEqual(leftovers, [], '不应残留 tmp 或暂存备份文件');
+  });
+});
+
+test('M1：cancelScheduledSave（重置/换库）后在途异步写也不得重建主文件', async () => {
+  await withDeferredStore(async ({ file, store }) => {
+    store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    store.flushSave();
+
+    store.addDoc({ url: 'https://example.com/b', title: 'B' });
+    let injected = false;
+    const realCopyFile = fs.promises.copyFile;
+    fs.promises.copyFile = async (from, to, ...rest) => {
+      const result = await realCopyFile(from, to, ...rest);
+      if (!injected && String(to).includes('.bak')) {
+        injected = true;
+        // 模拟"重置/换库"：数据即将整体作废，调度必须被取消
+        store.cancelScheduledSave();
+      }
+      return result;
+    };
+    try {
+      await sleep(500);
+    } finally {
+      fs.promises.copyFile = realCopyFile;
+    }
+    // 取消之后主文件应当停在 flush 的那一版（只有 A），不会被在途载荷改成 A+B
+    const main = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.deepEqual(main.docs.map((d) => d.title), ['A']);
+    assert.equal(store.saving, false);
+  });
+});
+
+// ---------- M4：写盘失败退避重试 ----------
+
+// 可控失败的编解码器：encode 抛错即模拟"磁盘满/只读"
+function failingCodec(state) {
+  return {
+    encode: (data) => {
+      state.attempts += 1;
+      if (state.failing) throw new Error('磁盘已满');
+      return Buffer.from(JSON.stringify(data), 'utf-8');
+    },
+    decode: (buf) => JSON.parse(buf.toString('utf-8')),
+  };
+}
+
+test('M4：写盘失败按退避重试，超限后停止自动重试，flush 仍可兜底', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docvault-test-'));
+  const file = path.join(dir, 'library.json');
+  const state = { attempts: 0, failing: true };
+  // 退避窗口压到 30/60ms，测试才跑得快；生产默认是 1000/3000
+  const store = new Store(file, { deferSaves: true, codec: failingCodec(state), retryDelays: [30, 60] });
+  try {
+    store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    // 初次（300ms 防抖）+ 2 次退避重试 = 3 次尝试后放弃
+    await sleep(700);
+    assert.equal(state.attempts, 3, '应当是 1 次首发 + 2 次退避重试');
+    assert.equal(store.retryExhausted, true, '超过重试上限后应停止自动重试');
+    assert.equal(store.dirty, true, '数据仍未落盘，dirty 必须保持');
+
+    // 放弃后不再自动排期（不会每 300ms 无限重试）
+    await sleep(400);
+    assert.equal(state.attempts, 3, '放弃后不应再有自动重试');
+
+    // 新的变更也不再自动排期（避免"边写边失败"死循环刷日志）
+    store.addDoc({ url: 'https://example.com/b', title: 'B' });
+    await sleep(450);
+    assert.equal(state.attempts, 3);
+
+    // 显式 flush 兜底：磁盘恢复正常后能完整落盘，并重置重试状态
+    state.failing = false;
+    store.flushSave();
+    assert.equal(store.retryExhausted, false);
+    assert.equal(store.dirty, false);
+    const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.deepEqual(data.docs.map((d) => d.title), ['B', 'A']);
+  } finally {
+    store.cancelScheduledSave();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M4：失败一次后恢复，退避重试成功即可落盘并清零失败计数', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docvault-test-'));
+  const file = path.join(dir, 'library.json');
+  const state = { attempts: 0, failing: true };
+  const store = new Store(file, { deferSaves: true, codec: failingCodec(state), retryDelays: [40] });
+  try {
+    store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    // 首发失败后把"磁盘"修好，让退避重试能成功
+    await sleep(320);
+    state.failing = false;
+    await sleep(200);
+    assert.equal(store.failCount, 0, '成功后失败计数应清零');
+    assert.equal(store.retryExhausted, false);
+    const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.equal(data.docs.length, 1);
+    assert.equal(state.attempts, 2, '首发失败 + 一次重试成功');
+  } finally {
+    store.cancelScheduledSave();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

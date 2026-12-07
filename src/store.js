@@ -47,6 +47,15 @@ class Store extends LibraryStore {
     this.saveTimer = null; // 防抖定时器
     this.saving = false; // 异步写进行中
     this.writeGen = 0; // 写世代：同步 flush 会作废在途异步写的 rename，防旧载荷覆盖新数据
+    // 写失败重试：第 1 次失败后 1s 重试、第 2 次后 3s 重试，再失败就放弃自动重试
+    // （磁盘满/只读/权限问题不会靠 300ms 一次的死循环解决，只会把日志刷满、白烧 CPU）。
+    // 放弃后仍保留显式 flush 兜底：锁定/退出/导入/停用/重置前都会 flush，读写恢复即落盘。
+    this.retryDelays = Array.isArray(options.retryDelays)
+      ? options.retryDelays.filter((n) => Number.isFinite(n) && n >= 0).slice(0, 5)
+      : [1000, 3000];
+    this.failCount = 0; // 连续失败次数（成功后清零）
+    this.retryExhausted = false; // 是否已放弃自动重试
+    this.nextRetryDelay = 0; // 下一次自动重试的等待时间（0 = 用默认防抖窗口）
     this.saveStats = { count: 0, asyncCount: 0, lastMs: 0, totalMs: 0 }; // DOCVAULT_DEBUG=1 打点
   }
 
@@ -185,6 +194,10 @@ class Store extends LibraryStore {
 
   #countSave(started) {
     this.saveStats.count += 1;
+    // 任何一次写盘成功（同步 flush 或异步）都恢复正常重试状态
+    this.failCount = 0;
+    this.nextRetryDelay = 0;
+    this.retryExhausted = false;
     if (DEBUG) {
       this.saveStats.lastMs = Date.now() - started;
       this.saveStats.totalMs += this.saveStats.lastMs;
@@ -204,6 +217,8 @@ class Store extends LibraryStore {
       return;
     }
     this.dirty = true;
+    // 已放弃自动重试（连续失败）：不再自动排期，等锁定/退出/改库前的显式 flush
+    if (this.retryExhausted) return;
     if (this.saveTimer !== null || this.saving) return; // 已有窗口在等/在写，写完后会补一轮
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
@@ -216,18 +231,29 @@ class Store extends LibraryStore {
   }
 
   // 异步原子写：与同步 save() 相同的「tmp → 备份 → rename → chmod」语义，
-  // 全部走 fs.promises，不阻塞主进程事件循环。
-  // 并发保护：写入前先领一个世代号（writeGen），rename 前再核对——
-  // 期间若发生过同步 flush（锁定/退出/换库，世代号已前进），本次在途写直接放弃，
-  // 避免"旧载荷后落盘覆盖新数据"。
+  // 重活（序列化、写 tmp、复制备份）走 fs.promises，不阻塞主进程事件循环。
+  //
+  // 并发保护（两段式）：
+  //   1) 重活阶段先领一个世代号（writeGen），每步之后检查是否已被同步 flush 接管；
+  //   2) 真正的落盘放在**同步提交段**里：从"检查世代号"到"两次 renameSync"之间
+  //      没有任何 await。JS 是单线程，因此 flushSave()/cancelScheduledSave()
+  //      不可能插进这段中间——不会出现"旧载荷在 flush 之后 rename、把新数据盖掉"。
+  //      备份也先复制到暂存位、在同一提交段里 rename，保证 .bak 永远是"上一次保存"，
+  //      不会出现"in-flight 写把 .bak 刷成和主文件一样"。
   saveAsync() {
     if (!this.deferSaves || !this.dirty || this.saving) return Promise.resolve();
     this.dirty = false;
     this.saving = true;
     const gen = (this.writeGen += 1);
     const tmp = `${this.file}.${gen}.tmp`;
+    const stagedBackup = `${this.backupFile}.${gen}.next`;
     const started = DEBUG ? Date.now() : 0;
     const stale = () => gen !== this.writeGen;
+    const cleanup = () => {
+      fs.promises.rm(tmp, { force: true }).catch(() => {});
+      fs.promises.rm(stagedBackup, { force: true }).catch(() => {});
+    };
+    let failed = false; // 失败时不能走"成功"计数与状态重置
     return (async () => {
       await fs.promises.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
       const payload = this.codec
@@ -238,35 +264,69 @@ class Store extends LibraryStore {
         mode: 0o600,
       });
       if (stale()) return; // 已被同步 flush 接管，丢弃这份载荷
+      const hasMain = fs.existsSync(this.file);
+      if (hasMain) await fs.promises.copyFile(this.file, stagedBackup);
+
+      // ---- 同步提交段开始 ----
+      if (stale()) return; // 复制备份期间被 flush 接管：丢弃，主文件与 .bak 都保持 flush 写入的状态
       try {
-        if (fs.existsSync(this.file)) await fs.promises.copyFile(this.file, this.backupFile);
-        await fs.promises.rename(tmp, this.file);
+        if (hasMain) fs.renameSync(stagedBackup, this.backupFile);
+        fs.renameSync(tmp, this.file);
       } catch {
         // 与同步版一致的退化路径：rename 不可用时按 Buffer 直接覆盖
-        await fs.promises.writeFile(this.file, await fs.promises.readFile(tmp), { mode: 0o600 });
-        await fs.promises.rm(tmp, { force: true });
+        if (hasMain) {
+          try {
+            fs.renameSync(stagedBackup, this.backupFile);
+          } catch {
+            /* 备份替换失败不阻断主文件写入 */
+          }
+        }
+        fs.writeFileSync(this.file, fs.readFileSync(tmp), { mode: 0o600 });
+        fs.rmSync(tmp, { force: true });
       }
       try {
-        await fs.promises.chmod(this.file, 0o600);
+        fs.chmodSync(this.file, 0o600); // 已存在的旧文件 mode 不会变，兜底纠正（一次 syscall）
       } catch {
         /* 权限纠正失败可忽略 */
       }
+      // ---- 同步提交段结束 ----
     })()
       .catch((err) => {
-        console.error(`[store] 异步保存失败: ${err.message}`);
+        failed = true;
         this.dirty = true; // 数据没落盘，保持 dirty 等下一次调度/flush 重试
+        this.failCount += 1;
+        cleanup();
+        if (this.failCount > this.retryDelays.length) {
+          this.retryExhausted = true;
+          this.nextRetryDelay = 0;
+          console.error(
+            `[store] 异步保存连续失败 ${this.failCount} 次（${err.message}），已停止自动重试；` +
+              '锁定/退出/导入前的 flush 仍会再尝试落盘'
+          );
+          return;
+        }
+        this.nextRetryDelay = this.retryDelays[this.failCount - 1];
+        console.error(
+          `[store] 异步保存失败（第 ${this.failCount} 次）：${err.message}，${this.nextRetryDelay}ms 后重试`
+        );
       })
       .then(() => {
         this.saving = false;
-        fs.promises.rm(tmp, { force: true }).catch(() => {}); // 清理 stale 放弃时留下的 tmp
-        this.saveStats.asyncCount += 1;
-        this.#countSave(started);
-        // 写入期间又产生变更（或失败重试）：再挂一个防抖窗口
-        if (this.dirty && this.saveTimer === null && this.deferSaves) {
+        cleanup(); // 清理 stale 放弃时留下的 tmp / 暂存备份
+        // 失败时不计数、不重置退避状态（否则会被当成"保存成功"进而死循环重试）
+        if (!failed) {
+          this.saveStats.asyncCount += 1;
+          this.#countSave(started);
+        }
+        // 写入期间又产生变更（或失败重试）：再挂一个窗口。
+        // 失败重试用退避延迟，正常变更用默认防抖窗口。
+        if (this.dirty && this.saveTimer === null && this.deferSaves && !this.retryExhausted) {
+          const delay = this.nextRetryDelay || SAVE_DEBOUNCE_MS;
+          this.nextRetryDelay = 0;
           this.saveTimer = setTimeout(() => {
             this.saveTimer = null;
             this.saveAsync();
-          }, SAVE_DEBOUNCE_MS);
+          }, delay);
         }
       });
   }
@@ -296,6 +356,9 @@ class Store extends LibraryStore {
     }
     this.dirty = false;
     this.writeGen += 1; // 同样作废在途异步写，防止旧实例在换库后重建旧文件
+    this.failCount = 0;
+    this.retryExhausted = false;
+    this.nextRetryDelay = 0;
   }
 
   // 暴露给渲染进程的快照（附带数据文件位置，便于用户备份）
