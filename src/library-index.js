@@ -166,6 +166,14 @@
     index.tagsLower.set(doc.id, new Set(doc.tags.map((tag) => tag.toLowerCase())));
   }
 
+  // 单文档增量维护：先把旧版本摘掉、再把新版本挂回去。
+  // 计数（counts.all/star/recent/unfiled、tagCounts）只在 detach/attach 内部加减，
+  // 调用方不要另外调整——这是唯一入口，避免"手工再减一次"导致计数漂移。
+  function applyDelta(index, prevDoc, nextDoc) {
+    if (prevDoc) detach(index, prevDoc);
+    if (nextDoc) attach(index, nextDoc);
+  }
+
   // 文件夹及其所有子孙 id（带缓存；Set 判重，避免旧实现 frontier.includes 的 O(F²)）
   function scopeOf(index, folderId) {
     const cached = index.scopeCache.get(folderId);
@@ -195,5 +203,5 @@
     );
   }
 
-  return { build, detach, attach, scopeOf, sortedTags, haystackOf };
+  return { build, detach, attach, applyDelta, scopeOf, sortedTags, haystackOf };
 });

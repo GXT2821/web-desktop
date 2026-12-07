@@ -277,6 +277,10 @@ async function main() {
     const id = card.dataset.id;
     const before = card.querySelector('.doc-star').classList.contains('on');
     const target = !before;
+    // 侧栏四个计数（全部/星标/最近/未分类）：点星标后"全部"必须不变（M2 计数漂移回归）
+    const readCounts = () => [...document.querySelectorAll('#sidenav .side-item .count')]
+      .map((n) => Number(n.textContent));
+    window.__countsBeforeStar = readCounts();
     const t0 = performance.now();
     card.querySelector('.doc-star').click();
     // 每次轮询重新按 id 找节点：旧实现是全量重绘（节点被整体替换），
@@ -286,7 +290,12 @@ async function main() {
       const tick = () => {
         const fresh = document.querySelector('.doc-card[data-id="' + id + '"] .doc-star');
         if (fresh && fresh.classList.contains('on') === target) {
-          resolve({ ms: Math.round((performance.now() - t0) * 10) / 10, before, after: target });
+          resolve({
+            ms: Math.round((performance.now() - t0) * 10) / 10,
+            before,
+            after: target,
+            countsBefore: window.__countsBeforeStar,
+          });
         } else if (performance.now() > deadline) {
           resolve({ ms: -1, timeout: true });
         } else {
@@ -300,6 +309,9 @@ async function main() {
   // 星标是否落到主进程（不只是界面上的乐观翻转）
   await sleep(500);
   const starPersisted = await shell.evaluate(`window.api.getLibrary().then((lib) => lib.docs.filter((d) => d.star).length)`);
+  // M2：乐观 + 服务端两次应用后，侧栏"全部文档"不得减少（历史缺陷是每点一次 -2）
+  const countsAfterStar = await shell.evaluate(`[...document.querySelectorAll('#sidenav .side-item .count')]
+    .map((n) => Number(n.textContent))`);
 
   const result = {
     docs: seeded.docs,
@@ -318,6 +330,8 @@ async function main() {
     searchExpectedHits: expectedHits,
     starClickLatencyMs: starResult ? starResult.ms : null,
     starPersisted,
+    countsBeforeStar: starResult ? starResult.countsBefore : null,
+    countsAfterStar,
   };
   log(JSON.stringify(result, null, 2));
 
@@ -330,6 +344,17 @@ async function main() {
     failures.push(`搜索命中 ${result.searchHits} 与预期 ${result.searchExpectedHits} 不一致`);
   }
   if (!starResult || starResult.ms < 0) failures.push('点星标后界面没有反馈');
+  if (starResult && starResult.countsBefore && Array.isArray(countsAfterStar)) {
+    const [allBefore, starBefore] = starResult.countsBefore;
+    const [allAfter, starAfter] = countsAfterStar;
+    if (allAfter !== allBefore) {
+      failures.push(`点星标后「全部文档」计数从 ${allBefore} 漂移到 ${allAfter}（M2 计数漂移）`);
+    }
+    const delta = starResult.after ? 1 : -1;
+    if (starAfter !== starBefore + delta) {
+      failures.push(`「星标」计数应从 ${starBefore} 变为 ${starBefore + delta}，实际 ${starAfter}`);
+    }
+  }
   if (result.starPersisted !== seeded.starred + 1 && result.starPersisted !== seeded.starred - 1) {
     failures.push(`星标没有正确落库（期望 ${seeded.starred}±1，实际 ${result.starPersisted}）`);
   }

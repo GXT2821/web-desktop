@@ -1128,10 +1128,10 @@
     const prev = state.lib.docs[at];
     state.lib.docs[at] = doc;
     // 索引增量更新（O(字段数)），不再整库重建：这是星标/改备注/打开文档这类
-    // 高频操作的响应从"随库大小线性增长"变成常数的关键
-    index.counts.all -= 1;
-    indexDetach(prev);
-    indexAttach(doc);
+    // 高频操作的响应从"随库大小线性增长"变成常数的关键。
+    // 计数只由 applyDelta 内部维护（detach 减、attach 加），这里不能再手工加减，
+    // 否则每来一次增量计数就少 1（星标乐观 + 服务端两次 apply 会少 2）。
+    LibIndex.applyDelta(index, prev, doc);
 
     // 侧栏四个计数与底部统计节点极少，直接重绘；标签云只在标签真的变了时重建，
     // 文件夹树只在文档所属文件夹变了时重建（打开文档/改备注/加星都不碰这两块）。
