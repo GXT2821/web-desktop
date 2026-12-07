@@ -377,10 +377,20 @@ class Vault {
     // 多系统共用一个 U 盘时，其他系统的令牌会在 openToken 的盘校验里被拦下
     // （这一步发生在验 PIN 之前，不会扣尝试次数），可以安全跳过；
     // 一旦出现 PIN 错误就停下——说明这枚就是本机的令牌，只是 PIN 不对。
+    // 令牌刚插回时，provider 的发现结果可能还是 600ms 缓存里的"不在场"
+    // （锁定页轮询会持续刷新这份缓存，而"按路径读元数据"的快路径又不会刷新它）。
+    // 结果是：界面已经显示"已检测到令牌"，点解锁却报"未检测到绑定的令牌"，要再点一次才好。
+    // 这里 miss 一次就强制重扫一遍，把"刚插上就解锁"这条路走通。
+    const findToken = (serial) => {
+      const hit = provider.findBySerial(serial);
+      if (hit) return hit;
+      provider.invalidate();
+      return provider.findBySerial(serial);
+    };
     const tryTokens = info
       ? [{ info, record }]
       : meta.tokens
-          .map((candidate) => ({ record: candidate, info: provider.findBySerial(candidate.serial) }))
+          .map((candidate) => ({ record: candidate, info: findToken(candidate.serial) }))
           .filter((entry) => entry.info);
 
     if (!tryTokens.length) throw new Error('未检测到绑定的令牌，请插入对应的 U 盘');

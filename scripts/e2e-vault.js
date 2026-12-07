@@ -107,6 +107,18 @@ async function waitFor(fn, timeout = 20000, step = 400) {
   throw new Error('waitFor timeout' + (lastErr ? `: ${lastErr.message}` : ''));
 }
 
+// 锁定页求值：窗口可能在"解锁→销毁→再锁定→重建"之间被替换，
+// 旧 CDP 目标随之失效；这里在求值失败时重连一次，避免把窗口重建误判成功能失败。
+let lock = null;
+async function evalLock(expression) {
+  try {
+    return await lock.evaluate(expression);
+  } catch (err) {
+    lock = await connect('lock.html');
+    return lock.evaluate(expression);
+  }
+}
+
 const CLICK = (sel, text) => `(() => {
   const n = [...document.querySelectorAll(${JSON.stringify(sel)})].find(x => x.textContent.includes(${JSON.stringify(text)}));
   if (!n) throw new Error('button not found: ' + ${JSON.stringify(text)});
@@ -207,20 +219,20 @@ async function main() {
   // 6. 手动锁定 → 锁定页（点击后主窗口立即销毁，应答可能丢失，属预期）
   await shell.evaluate(OPEN_MORE_MENU).catch(() => {});
   await shell.evaluate(CLICK('.menubar-entry', '锁定')).catch(() => {});
-  let lock = await waitFor(async () => {
+  lock = await waitFor(async () => {
     try { return await connect('lock.html'); } catch { return null; }
   });
   try { shell.ws.close(); } catch { /* 忽略 */ }
   log('已锁定，锁定页出现');
 
   // 7. 等令牌检测到 → 先输错 PIN
-  await waitFor(() => lock.evaluate(`document.getElementById('tokenState').classList.contains('ok')`));
-  await lock.evaluate(SUBMIT_PIN('999999')).catch(() => {});
-  await waitFor(() => lock.evaluate(`(document.getElementById('unlockError').textContent || '').includes('PIN 不正确')`));
-  log('错误 PIN 被拒绝：' + (await lock.evaluate(`document.getElementById('unlockError').textContent`)));
+  await waitFor(() => evalLock(`document.getElementById('tokenState').classList.contains('ok')`));
+  await evalLock(SUBMIT_PIN('999999')).catch(() => {});
+  await waitFor(() => evalLock(`(document.getElementById('unlockError').textContent || '').includes('PIN 不正确')`));
+  log('错误 PIN 被拒绝：' + (await evalLock(`document.getElementById('unlockError').textContent`)));
 
   // 8. 正确 PIN 解锁 → 回到主界面，数据完好
-  await lock.evaluate(SUBMIT_PIN(PIN)).catch(() => {});
+  await evalLock(SUBMIT_PIN(PIN)).catch(() => {});
   shell = await waitFor(async () => {
     try { return await connect('shell.html'); } catch { return null; }
   });
@@ -239,8 +251,8 @@ async function main() {
 
   // 10. 插回令牌 → 再次解锁
   fs.renameSync(TOKEN_FILE + '.away', TOKEN_FILE);
-  await waitFor(() => lock.evaluate(`document.getElementById('tokenState').classList.contains('ok')`));
-  await lock.evaluate(SUBMIT_PIN(PIN)).catch(() => {});
+  await waitFor(() => evalLock(`document.getElementById('tokenState').classList.contains('ok')`));
+  await evalLock(SUBMIT_PIN(PIN)).catch(() => {});
   shell = await waitFor(async () => {
     try { return await connect('shell.html'); } catch { return null; }
   });
@@ -260,23 +272,23 @@ async function main() {
   log('再次锁定 ✓');
 
   // 12. 恢复码流程：模拟"令牌丢了"——移走旧令牌，用恢复码 + 新令牌救回数据
-  await waitFor(() => lock.evaluate(`window.__lockReady === true`));
+  await waitFor(() => evalLock(`window.__lockReady === true`));
   fs.renameSync(TOKEN_FILE, TOKEN_FILE + '.lost');
   const newTokenDir = path.join(TOKEN_DIR, 'newtoken');
   fs.mkdirSync(newTokenDir, { recursive: true });
   await soft.createToken(newTokenDir, '654321');
 
-  await lock.evaluate(`document.getElementById('toRecover').click()`);
-  await waitFor(() => lock.evaluate(`!document.getElementById('recoverView').hidden`));
-  await lock.evaluate(`(() => {
+  await evalLock(`document.getElementById('toRecover').click()`);
+  await waitFor(() => evalLock(`!document.getElementById('recoverView').hidden`));
+  await evalLock(`(() => {
     document.getElementById('codeInput').value = ${JSON.stringify(code)};
     document.getElementById('recoverForm').requestSubmit();
     return true;
   })()`);
   await waitFor(async () => {
-    const shown = await lock.evaluate(`!document.getElementById('bindStep').hidden`);
+    const shown = await evalLock(`!document.getElementById('bindStep').hidden`);
     if (!shown) {
-      const err = await lock.evaluate(`(document.getElementById('recoverError').textContent || '')`);
+      const err = await evalLock(`(document.getElementById('recoverError').textContent || '')`);
       if (err) throw new Error('恢复码被拒绝: ' + err);
     }
     return shown;
@@ -284,24 +296,24 @@ async function main() {
   log('恢复码验证通过，进入绑定新令牌步骤');
 
   // 13. 选择新令牌 → PIN → 绑定
-  await waitFor(() => lock.evaluate(`document.querySelectorAll('#bindTokenList .token-item').length > 0`));
-  await lock.evaluate(`(() => {
+  await waitFor(() => evalLock(`document.querySelectorAll('#bindTokenList .token-item').length > 0`));
+  await evalLock(`(() => {
     const items = [...document.querySelectorAll('#bindTokenList .token-item')];
     const fresh = items.find(x => x.textContent.includes('newtoken')) || items[items.length - 1];
     fresh.click();
     return true;
   })()`);
-  await waitFor(() => lock.evaluate(`!document.getElementById('bindForm').hidden`));
-  await lock.evaluate(`(() => {
+  await waitFor(() => evalLock(`!document.getElementById('bindForm').hidden`));
+  await evalLock(`(() => {
     document.getElementById('bindPin').value = '654321';
     document.getElementById('bindPin2').value = '654321';
     document.getElementById('bindForm').requestSubmit();
     return true;
   })()`);
   const newCode = await waitFor(async () => {
-    const v = await lock.evaluate(`(document.getElementById('newCodeText').textContent || '')`);
+    const v = await evalLock(`(document.getElementById('newCodeText').textContent || '')`);
     if (!v) {
-      const err = await lock.evaluate(`(document.getElementById('bindError').textContent || '')`);
+      const err = await evalLock(`(document.getElementById('bindError').textContent || '')`);
       if (err) throw new Error('绑定失败: ' + err);
     }
     return v;
@@ -311,7 +323,7 @@ async function main() {
   log('新令牌绑定成功，新恢复码已生成');
 
   // 14. 确认保存 → 进入文档库，数据完好
-  await lock.evaluate(`(() => {
+  await evalLock(`(() => {
     const cb = document.getElementById('newCodeSaved');
     cb.checked = true; cb.dispatchEvent(new Event('change'));
     document.getElementById('finishBtn').click();

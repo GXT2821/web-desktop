@@ -744,3 +744,23 @@ test('保险库：启用时密文写失败会清理残留文件，不留下孤�
     assert.equal(fs.existsSync(path.join(dataDir, 'library.enc')), false, '失败后不应留下半截密文');
     assert.equal(vault.isEnabled(), false);
   }));
+
+test('刚插回令牌就解锁：发现缓存还是"不在场"时也必须成功', () =>
+  withEnv(async ({ dataDir, tokenDir }) => {
+    const token = await soft.createToken(tokenDir, '123456');
+    const vault = new Vault(dataDir);
+    await vault.enroll({ tokenPath: token.path, pin: '123456', library: SAMPLE });
+    vault.lock();
+
+    // 模拟"拔盾"：把令牌文件移走，并让发现缓存刷新成"不在场"
+    const away = `${token.path}.away`;
+    fs.renameSync(token.path, away);
+    provider.discover({ fresh: true });
+    assert.equal(provider.findBySerial(token.serial), null, '拔掉后不应发现令牌');
+
+    // 插回去立刻解锁：引擎内部必须自己重扫，不能拿缓存里的空结果报"未检测到令牌"
+    fs.renameSync(away, token.path);
+    const result = await vault.unlock({ pin: '123456' });
+    assert.equal(result.serial, token.serial);
+    assert.equal(vault.isLocked(), false);
+  }));
