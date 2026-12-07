@@ -697,8 +697,19 @@
   // ==================== 侧栏折叠 ====================
   const SIDEBAR_KEY = 'docvault.sidebarCollapsed';
 
+  // 折叠/展开切换的动画计时器（样式见 shell.css 的 .sidebar-switch）
+  let sidebarAnimTimer = null;
+
   function setSidebarCollapsed(collapsed, { persist = true } = {}) {
+    const changed = dom.app.classList.contains('collapsed') !== collapsed;
     dom.app.classList.toggle('collapsed', collapsed);
+    // 宽度是即时切换的（只触发一次布局与一次 webview resize）；
+    // 「手感」由 180ms 的 transform/opacity 动画提供，不逐帧改宽度。
+    if (changed) {
+      dom.app.classList.add('sidebar-switch');
+      clearTimeout(sidebarAnimTimer);
+      sidebarAnimTimer = setTimeout(() => dom.app.classList.remove('sidebar-switch'), 200);
+    }
     dom.collapseBtn.title = collapsed ? '展开侧栏' : '折叠侧栏';
     dom.collapseBtn.setAttribute('aria-label', dom.collapseBtn.title);
     dom.collapseBtn.setAttribute('aria-expanded', String(!collapsed));

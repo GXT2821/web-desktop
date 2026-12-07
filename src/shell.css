@@ -94,8 +94,9 @@ svg {
   width: 276px;
   flex-shrink: 0;
   overflow: hidden;
-  will-change: width;
-  transition: width 0.18s cubic-bezier(0.2, 0, 0, 1), padding 0.18s cubic-bezier(0.2, 0, 0, 1);
+  /* 折叠是"两档定宽"的即时切换，不再给 width/padding 加过渡：
+     逐帧改宽度会让右侧内容（以及 webview）每帧跟着 resize，掉帧且开销大。
+     切换手感由 .sidebar-switch 里的 transform/opacity 动画提供（合成层属性，不触发布局）。 */
   display: flex;
   flex-direction: column;
   background: var(--sidebar-bg);
@@ -119,7 +120,6 @@ svg {
   gap: 10px;
   padding: 0 16px 14px;
   overflow: hidden;
-  transition: padding 0.18s cubic-bezier(0.2, 0, 0, 1), gap 0.18s cubic-bezier(0.2, 0, 0, 1);
 }
 
 /* 品牌标记：直接使用应用图标（src/brand.png），不再手绘 CSS 方块 */
@@ -175,6 +175,25 @@ svg {
   font-style: normal;
   font-size: 11px;
   color: var(--text-3);
+}
+
+/* 折叠切换的"手感"动画：只动 transform/opacity（合成层），不产生布局与重排。
+   shell.js 在切换瞬间给 .sidebar 加 .sidebar-switch，180ms 后移除。 */
+.sidebar-switch .sidenav,
+.sidebar-switch .brand-mark,
+.sidebar-switch .collapse-btn {
+  animation: sidebar-pop 0.18s cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes sidebar-pop {
+  from {
+    opacity: 0.3;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 /* 折叠按钮：默认靠右、淡一点，别抢品牌标识的视觉重心 */
@@ -494,7 +513,6 @@ svg {
   flex-direction: column;
   gap: 2px;
   padding: 0 8px 8px;
-  transition: padding 0.18s cubic-bezier(0.2, 0, 0, 1), gap 0.18s cubic-bezier(0.2, 0, 0, 1);
 }
 
 .side-item {
@@ -504,7 +522,6 @@ svg {
   width: 100%;
   overflow: hidden;
   padding: 7px 9px;
-  transition: padding 0.18s cubic-bezier(0.2, 0, 0, 1);
   border: none;
   border-radius: 9px;
   background: transparent;
