@@ -46,6 +46,120 @@
   // 超出上限时把最久没用的网页标签"休眠"（销毁 guest、释放内存），切回来自动重新加载。
   const MAX_LIVE_WEBVIEWS = 6;
 
+  // ==================== 网页承载方式（P1-1） ====================
+  // 'webview'（默认）：<webview> 元素挂在 DOM 里，由宿主 CSS 控制显隐；
+  // 'wcv'：Electron WebContentsView，原生视图由主进程挂在窗口上，按内容区矩形定位。
+  // 两条路径的对外行为（打开/切换/休眠/标题/地址/加载态）保持一致，见 src/views.js。
+  let USE_WCV = false;
+  // 原生视图永远盖在页面之上：弹窗/下载面板打开时先把视图藏起来，关掉再显示
+  let viewPaused = false;
+
+  function viewRectOf(item) {
+    const rect = item.viewEl.getBoundingClientRect();
+    return {
+      x: Math.round(rect.left),
+      y: Math.round(rect.top),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    };
+  }
+
+  function attachView(item) {
+    if (!USE_WCV || item.live) return;
+    item.live = true;
+    item.loadbar.hidden = false;
+    window.api
+      .viewAttach({ id: item.id, url: item.currentUrl || item.url, rect: viewRectOf(item) })
+      .then((result) => {
+        if (result && result.state) applyViewState(item, result.state);
+      })
+      .catch((err) => {
+        item.live = false;
+        item.loadbar.hidden = true;
+        showLoadError(item, {
+          errorDescription: err.message,
+          errorCode: -2,
+          validatedURL: item.currentUrl || item.url,
+        });
+      });
+  }
+
+  function detachView(item) {
+    if (!USE_WCV || !item.live) return;
+    window.api.viewDetach(item.id).catch(noop);
+    item.live = false;
+    item.ready = false;
+    item.loadbar.hidden = true;
+    item.tabEl.classList.remove('busy');
+  }
+
+  function applyViewState(item, state) {
+    if (!state) return;
+    item.ready = true;
+    item.canGoBack = state.canGoBack === true;
+    if (state.url) {
+      item.currentUrl = state.url;
+      item.tabEl.title = state.url;
+    }
+    if (activeTab === item) updateToolbar();
+  }
+
+  function showView(item) {
+    if (!USE_WCV || !item || item.kind !== 'web') return;
+    // 先隐藏其它视图，再显示当前这层（等价于旧的 display:none 切换）
+    window.api.viewHideAll().catch(noop);
+    if (!item.live) {
+      attachView(item);
+      return;
+    }
+    window.api.viewShow({ id: item.id, rect: viewRectOf(item) }).catch(noop);
+    window.api.viewCommand(item.id, 'focus').catch(noop);
+    window.api
+      .viewState(item.id)
+      .then((state) => applyViewState(item, state))
+      .catch(noop);
+  }
+
+  function hideAllViews() {
+    if (USE_WCV) window.api.viewHideAll().catch(noop);
+  }
+
+  // 原生视图不跟随布局：窗口缩放、侧栏折叠、标签切换后都要按内容区矩形重新定位
+  function syncBounds() {
+    if (!USE_WCV || viewPaused) return;
+    if (!activeTab || activeTab.kind !== 'web' || !activeTab.live) return;
+    window.api.viewBounds(activeTab.id, viewRectOf(activeTab)).catch(noop);
+  }
+
+  // 弹窗/下载面板会盖在内容区上：wcv 模式下这些界面打开时先隐藏原生视图
+  function setViewPaused(next) {
+    if (!USE_WCV) return;
+    if (next === viewPaused) return;
+    viewPaused = next;
+    if (viewPaused) hideAllViews();
+    else if (activeTab && activeTab.kind === 'web') showView(activeTab);
+  }
+
+  function watchOverlays() {
+    if (!USE_WCV) return;
+    const targets = [document.getElementById('modalRoot'), document.getElementById('dlPanel')].filter(Boolean);
+    const sync = () => {
+      const blocked = targets.some((node) => node && !node.hidden);
+      setViewPaused(blocked);
+    };
+    const observer = new MutationObserver(sync);
+    for (const node of targets) observer.observe(node, { attributes: true, attributeFilter: ['hidden'] });
+    sync();
+  }
+
+  // 主进程推上来的网页事件（wcv 模式）
+  function dispatchViewEvent(payload) {
+    if (!payload || !payload.tabId) return;
+    const item = tabs.find((tab) => tab.id === payload.tabId);
+    if (!item || !item.handleViewEvent) return;
+    item.handleViewEvent(payload);
+  }
+
   function createWebTab({ url, title, docId }) {
     // webview 惰性创建：首次激活才挂载加载（见 attachWebview / detachWebview）
     const loadbar = el('div', { class: 'loadbar', hidden: true });
@@ -71,6 +185,8 @@
       tabEl,
       viewEl,
       webview: null,
+      live: false, // wcv 模式：主进程里是否已有对应的原生视图
+      canGoBack: false,
       loadbar,
       errorBox,
       label,
@@ -151,6 +267,66 @@
     };
     item.bindWebviewEvents = bindWebviewEvents;
 
+    // wcv 模式：主进程把 webContents 事件转成同样的语义推过来。
+    // 处理逻辑与上面的 webview 监听保持一致（标题/地址/加载态/错误页）。
+    item.handleViewEvent = (payload) => {
+      switch (payload.type) {
+        case 'did-start-loading':
+          item.loadbar.hidden = false;
+          tabEl.classList.add('busy');
+          if (!errorBox.hidden) errorBox.hidden = true;
+          break;
+        case 'did-stop-loading':
+          item.loadbar.hidden = true;
+          tabEl.classList.remove('busy');
+          item.ready = true;
+          window.api
+            .viewState(item.id)
+            .then((state) => applyViewState(item, state))
+            .catch(noop);
+          break;
+        case 'did-navigate':
+        case 'did-navigate-in-page':
+          if (payload.url) {
+            item.currentUrl = payload.url;
+            tabEl.title = payload.url;
+            if (activeTab === item) updateToolbar();
+          }
+          saveSession();
+          break;
+        case 'page-title-updated': {
+          const pageTitle = (payload.title || '').trim();
+          if (!pageTitle) break;
+          if (item.docId) {
+            const doc = docsById().get(item.docId);
+            if (doc && doc.titleAuto) {
+              window.api.autoTitle(item.docId, pageTitle).then(Library.absorb).catch(() => {});
+            }
+            break;
+          }
+          item.title = pageTitle;
+          item.label.textContent = pageTitle;
+          tabEl.title = item.currentUrl;
+          scheduleRelayout();
+          saveSession();
+          break;
+        }
+        case 'did-fail-load':
+          if (payload.isMainFrame === false) break;
+          if (payload.errorCode === -3) break; // ABORTED：用户主动打断
+          // 失败的视图先拆掉，让 HTML 错误页露出来（原生视图会盖住它）
+          detachView(item);
+          showLoadError(item, payload);
+          break;
+        case 'crashed':
+          detachView(item);
+          showLoadError(item, { errorDescription: '页面进程异常退出', errorCode: -1, validatedURL: item.currentUrl });
+          break;
+        default:
+          break;
+      }
+    };
+
     tabs.push(item);
     scheduleRelayout();
     saveSession();
@@ -174,6 +350,10 @@
           text: '重试',
           onclick: () => {
             item.errorBox.hidden = true;
+            if (USE_WCV) {
+              attachView(item);
+              return;
+            }
             try {
               item.webview.reload();
             } catch {
@@ -248,14 +428,14 @@
 
   // 超出上限时，把最久没激活的网页标签休眠掉
   function enforceLiveLimit() {
-    const live = tabs.filter((t) => t.webview);
+    const live = tabs.filter((t) => (USE_WCV ? t.live : t.webview));
     const excess = live.length - MAX_LIVE_WEBVIEWS;
     if (excess <= 0) return;
     live
       .filter((t) => t !== activeTab)
       .sort((a, b) => (a.lastActiveAt || 0) - (b.lastActiveAt || 0))
       .slice(0, excess)
-      .forEach(detachWebview);
+      .forEach((t) => (USE_WCV ? detachView(t) : detachWebview(t)));
   }
 
   // ---- 标签溢出：不滚动、不显示滚动条；最早的隐藏，右上下拉按钮里找回 ----
@@ -416,9 +596,12 @@
   function activate(item) {
     if (!item) return;
     activeTab = item;
-    // 必须在隐藏之前发：display:none 之后 webContents 收不到输入事件
-    for (const tab of tabs) {
-      if (tab !== item) sendMouseLeave(tab);
+    // 必须在隐藏之前发：display:none 之后 webContents 收不到输入事件。
+    // wcv 模式下视图直接从窗口上摘掉、不接收事件，不需要这个补偿。
+    if (!USE_WCV) {
+      for (const tab of tabs) {
+        if (tab !== item) sendMouseLeave(tab);
+      }
     }
     for (const tab of tabs) {
       tab.tabEl.classList.toggle('active', tab === item);
@@ -427,12 +610,18 @@
     updateToolbar();
     if (item.kind === 'web') {
       item.lastActiveAt = Date.now();
-      try {
-        attachWebview(item);
-        item.webview.focus();
-      } catch {
-        /* guest 还没准备好时忽略 */
+      if (USE_WCV) {
+        showView(item);
+      } else {
+        try {
+          attachWebview(item);
+          item.webview.focus();
+        } catch {
+          /* guest 还没准备好时忽略 */
+        }
       }
+    } else if (USE_WCV) {
+      hideAllViews(); // 回到文档库列表：把网页视图全部摘下
     }
     enforceLiveLimit();
     item.tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -502,6 +691,7 @@
     if (idx === -1) return;
     tabs.splice(idx, 1);
     tabWidthCache.delete(item);
+    if (USE_WCV) detachView(item); // 原生视图由主进程销毁
     item.tabEl.remove();
     item.viewEl.remove(); // 移除 <webview> 会销毁对应 guest，链接与登录态仍留在 session 里
     if (activeTab === item) activate(tabs[Math.min(idx, tabs.length - 1)] || libraryTab);
@@ -546,10 +736,14 @@
     dom.addr.title = url;
 
     let canGoBack = false;
-    try {
-      canGoBack = activeTab.ready && activeTab.webview.canGoBack();
-    } catch {
-      canGoBack = false;
+    if (USE_WCV) {
+      canGoBack = activeTab.canGoBack === true;
+    } else {
+      try {
+        canGoBack = activeTab.ready && activeTab.webview.canGoBack();
+      } catch {
+        canGoBack = false;
+      }
     }
     dom.navBack.disabled = !canGoBack;
   }
@@ -557,6 +751,10 @@
   function bindToolbar() {
     dom.navBack.addEventListener('click', () => {
       if (!activeTab || activeTab.kind !== 'web') return;
+      if (USE_WCV) {
+        window.api.viewCommand(activeTab.id, 'back').catch(noop);
+        return;
+      }
       try {
         activeTab.webview.goBack();
       } catch {
@@ -566,6 +764,10 @@
 
     dom.navReload.addEventListener('click', () => {
       if (!activeTab || activeTab.kind !== 'web') return;
+      if (USE_WCV) {
+        window.api.viewCommand(activeTab.id, 'reload').catch(noop);
+        return;
+      }
       try {
         activeTab.webview.reload();
       } catch {
@@ -762,6 +964,13 @@
       }
     }
     scheduleRelayout(); // 侧栏宽度变化会改变标签区可用宽度
+    scheduleBoundsSync(); // wcv 模式：内容区宽度变了，原生视图要跟着挪
+  }
+
+  // 一下帧对齐原生视图（侧栏切换是即时的，布局已在同一轮完成）
+  function scheduleBoundsSync() {
+    if (!USE_WCV) return;
+    requestAnimationFrame(() => syncBounds());
   }
 
   function bindSidebar() {
@@ -792,7 +1001,10 @@
     } else if (key === 'w') {
       if (activeTab && activeTab.kind === 'web') closeTab(activeTab);
     } else if (key === 'r') {
-      if (activeTab && activeTab.kind === 'web' && activeTab.webview) {
+      if (!activeTab || activeTab.kind !== 'web') return;
+      if (USE_WCV) {
+        if (activeTab.live) window.api.viewCommand(activeTab.id, 'reload').catch(noop);
+      } else if (activeTab.webview) {
         try {
           activeTab.webview.reload();
         } catch {
@@ -890,6 +1102,22 @@
 
     // 主进程拦截到网页弹窗 → 在应用内开新标签
     window.api.onOpenTab((url) => openUrl(url));
+
+    // 网页承载方式：默认 webview；主进程可用 DOCVAULT_VIEW_MODE=wcv 切到 WebContentsView
+    try {
+      USE_WCV = (await window.api.viewMode()) === 'wcv';
+    } catch {
+      USE_WCV = false;
+    }
+    if (USE_WCV) {
+      window.api.onViewEvent(dispatchViewEvent);
+      watchOverlays();
+      // 原生视图不跟随布局：窗口缩放后按内容区重新对齐
+      window.addEventListener('resize', () => requestAnimationFrame(syncBounds));
+      if (typeof ResizeObserver === 'function') {
+        new ResizeObserver(() => requestAnimationFrame(syncBounds)).observe(dom.content);
+      }
+    }
     // 网页标签获得焦点时，快捷键由主进程转发过来
     window.api.onShortcut((key) => handleShortcut(key));
 
@@ -913,6 +1141,11 @@
       if (window.__bootMarks) window.__bootMarks.interactiveAt = performance.now();
     }
   }
+
+  // 窗口卸载前通知主进程销毁原生视图（wcv 模式）
+  window.addEventListener('beforeunload', () => {
+    if (USE_WCV) hideAllViews();
+  });
 
   boot();
 })();

@@ -12,6 +12,7 @@
     "test": "node --test test/*.test.js",
     "test:e2e": "node scripts/e2e-vault.js",
     "test:e2e:auto": "node scripts/e2e-autounlock.js",
+    "test:e2e:tabs": "node scripts/e2e-tabs.js",
     "test:bench": "node scripts/bench-ui.js",
     "icons": "electron scripts/build-icons.js --force-device-scale-factor=1",
     "pack": "electron-builder --dir",

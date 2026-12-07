@@ -73,6 +73,20 @@ contextBridge.exposeInMainWorld('api', {
   onDownloadFailed: (callback) => {
     ipcRenderer.on('downloads:failed', (_event, payload) => callback(payload));
   },
+  // 网页视图（P1-1：WebContentsView 路径，仅在 DOCVAULT_VIEW_MODE=wcv 时生效）
+  viewMode: () => call('view:mode'),
+  viewAttach: (payload) => call('view:attach', payload),
+  viewShow: (payload) => call('view:show', payload),
+  viewHideAll: () => call('view:hide-all'),
+  viewDetach: (id) => call('view:detach', { id }),
+  viewBounds: (id, rect) => call('view:bounds', { id, rect }),
+  viewCommand: (id, cmd) => call('view:command', { id, cmd }),
+  viewState: (id) => call('view:state', { id }),
+  viewLive: () => call('view:live'),
+  onViewEvent: (callback) => {
+    ipcRenderer.on('view:event', (_event, payload) => callback(payload));
+  },
+
   // 打开中的标签页（仅内存，供锁定后重建窗口时恢复）
   saveSession: (state) => ipcRenderer.send('session:save', state),
   getSession: () => call('session:get'),

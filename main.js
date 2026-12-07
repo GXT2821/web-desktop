@@ -16,6 +16,7 @@ const { Vault } = require('./src/vault');
 const { resetDataDir, listTargets, removeTokenFile } = require('./src/reset');
 const { createSessionStore, createDebouncedSaver } = require('./src/session');
 const { isIdleLock } = require('./src/idle');
+const { ViewManager } = require('./src/views');
 const softToken = require('./src/token/soft-token');
 const tokenProvider = require('./src/token/provider');
 
@@ -102,6 +103,21 @@ function broadcastToWindows(channel, payload) {
   }
 }
 
+// 网页视图管理器（wcv 模式使用）。事件通过主窗口回传给渲染层。
+const views = new ViewManager({
+  isOpenable,
+  bindDevtools,
+  emit: (payload) => {
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) return;
+    if (payload.type === 'open-tab') {
+      win.webContents.send('open-tab', { url: payload.url });
+      return;
+    }
+    win.webContents.send('view:event', payload);
+  },
+});
+
 // 下载记录与管理（不含流式内容，只记元数据）
 const downloads = new Downloads({
   dataDir: DATA_DIR,
@@ -160,6 +176,13 @@ function isLockUrl(raw) {
 
 // 默认允许的网页权限：只留"不碰硬件与隐私"的两项，其余（摄像头/麦克风/定位/通知/USB 等）一律拒绝
 const ALLOWED_PERMISSIONS = new Set(['fullscreen', 'clipboard-sanitized-write']);
+
+// 网页承载方式：
+//   'webview'（默认）= 现有的 <webview> 标签，行为完全不变；
+//   'wcv'            = Electron WebContentsView（P1-1 迁移路径，独立开关，便于灰度与回退）。
+// 为什么默认不开：视图是原生层，永远盖在页面之上，弹窗/下载面板需要"先隐藏视图再显示弹窗"，
+// 与现有 DOM 层级语义不同，属于产品可见的交互变化，需要单独灰度（见交付报告）。
+const VIEW_MODE = process.env.DOCVAULT_VIEW_MODE === 'wcv' ? 'wcv' : 'webview';
 
 // ---------- 通用工具 ----------
 
@@ -341,6 +364,12 @@ function createMainWindow() {
   // macOS 关掉窗口后应用还活着；不能让它"关窗=绕过解锁"，关窗即锁定。
   // Windows/Linux 关窗即退出，交给 window-all-closed。
   win.on('closed', () => {
+    // wcv 模式：窗口销毁前先把原生视图全部拆掉，避免留下孤儿 webContents
+    try {
+      views.destroyAll();
+    } catch {
+      /* 忽略 */
+    }
     if (mainWindow === win) mainWindow = null;
     if (app.isQuitting || process.platform !== 'darwin') return;
     // 关窗后应用仍在后台运行：必须上锁，避免"关窗再点 Dock 就绕过令牌"。
@@ -683,6 +712,49 @@ function registerIpc() {
 
 }
 
+// ---------- 网页视图（P1-1：WebContentsView 路径）----------
+// 只在 DOCVAULT_VIEW_MODE=wcv 时被渲染层调用；默认 webview 模式不会走到这里。
+function registerViewIpc() {
+  // 模式查询不依赖数据层，渲染层启动时第一件事就是问这个
+  ipcMain.handle('view:mode', (event) => {
+    if (trustedSender(event) !== 'main') return { ok: false, error: '当前窗口无权执行此操作' };
+    return { ok: true, data: VIEW_MODE };
+  });
+
+  handle('view:attach', ({ id, url, rect } = {}) => {
+    if (VIEW_MODE !== 'wcv') throw new Error('当前不是 WebContentsView 模式');
+    views.attach(mainWindow, id, url, rect);
+    return { id, state: views.state(id) };
+  });
+  handle('view:show', ({ id, rect } = {}) => {
+    if (VIEW_MODE !== 'wcv') throw new Error('当前不是 WebContentsView 模式');
+    return views.show(mainWindow, id, rect);
+  });
+  handle('view:hide-all', () => {
+    if (VIEW_MODE !== 'wcv') return true;
+    views.hideAll(mainWindow);
+    return true;
+  });
+  handle('view:detach', ({ id } = {}) => {
+    if (VIEW_MODE !== 'wcv') return true;
+    return views.detach(id);
+  });
+  handle('view:bounds', ({ id, rect } = {}) => {
+    if (VIEW_MODE !== 'wcv') return true;
+    return views.setBounds(mainWindow, id, rect);
+  });
+  handle('view:command', ({ id, cmd } = {}) => {
+    if (VIEW_MODE !== 'wcv') throw new Error('当前不是 WebContentsView 模式');
+    return views.command(id, cmd);
+  });
+  handle('view:state', ({ id } = {}) => {
+    if (VIEW_MODE !== 'wcv') return null;
+    return views.state(id);
+  });
+  // 存活视图 id（E2E 与"休眠上限"自检用；webview 模式返回空数组）
+  handle('view:live', () => (VIEW_MODE === 'wcv' ? views.liveIds() : []));
+}
+
 // ---------- 保险库：生命周期 ----------
 
 // 用户确认进入：加载数据 → 打开主窗口 → 销毁锁定窗口
@@ -797,6 +869,11 @@ function doLock(reason) {
     lockWindow.show();
     // 复位锁定页：清掉"已读取/等待确定"或恢复态残留，重新按 locked 渲染
     lockWindow.webContents.reload();
+  }
+  try {
+    views.destroyAll();
+  } catch {
+    /* 忽略 */
   }
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
   mainWindow = null;
@@ -1340,6 +1417,7 @@ if (!gotLock) {
   app.whenReady().then(() => {
     setupMenu();
     registerIpc();
+    registerViewIpc();
     registerVaultIpc();
     registerSessionIpc();
 
