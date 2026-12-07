@@ -293,9 +293,12 @@ class Store extends LibraryStore {
     })()
       .catch((err) => {
         failed = true;
+        cleanup();
+        // 已被同步 flush 接管（世代号前进）：这份旧载荷本来就要作废，
+        // 它的失败不该把 dirty 翻回来，也不该占用重试配额。
+        if (stale()) return;
         this.dirty = true; // 数据没落盘，保持 dirty 等下一次调度/flush 重试
         this.failCount += 1;
-        cleanup();
         if (this.failCount > this.retryDelays.length) {
           this.retryExhausted = true;
           this.nextRetryDelay = 0;
@@ -333,17 +336,30 @@ class Store extends LibraryStore {
 
   // 锁定 / 退出 / 换库前调用：清掉防抖窗口，把未落盘的变更同步写下去。
   // 同步写会前进 writeGen，在途的异步写随之作废（不会覆盖这里写下的数据）。
+  //
+  // 判定条件是 `dirty || saving`，不能只看 dirty：
+  // saveAsync 一开始就把 dirty 清成 false，而载荷要到之后才真正提交（写 tmp → 备备份 →
+  // 提交段 rename）。在这个几毫秒到几十毫秒的窗口里，内存里那份才是最新数据；
+  // 若此时锁定/退出触发 flush 只推进世代号，就会把唯一一份最新载荷作废——
+  // 磁盘停在上一次，.bak 也是旧版，用户最后一次变更静默丢失。
   flushSave() {
     if (this.saveTimer !== null) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
     if (!this.deferSaves) return; // 非防抖模式下每次变更都已即时落盘
-    if (this.dirty) {
+    if (this.dirty || this.saving) {
       this.dirty = false;
-      this.save();
+      try {
+        this.save();
+      } catch (err) {
+        // 同步写失败（磁盘满/只读）：把 dirty 放回去，后续 flush / 重试仍有机会落盘，
+        // 不能让"写失败"顺带把待写状态也清掉。
+        this.dirty = true;
+        throw err;
+      }
     } else {
-      this.writeGen += 1; // 即使无变更也作废在途异步写，保证 flush 后磁盘状态以同步写为准
+      this.writeGen += 1; // 没有待写内容也没有在途写：只作废可能存在的旧异步提交
     }
   }
 

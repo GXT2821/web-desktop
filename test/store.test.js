@@ -865,3 +865,136 @@ test('M4：失败一次后恢复，退避重试成功即可落盘并清零失败
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------- M1b 回归：flush 不能作废「在途写」里的最新载荷 ----------
+//
+// 缺陷：saveAsync() 一进来就把 dirty 清成 false，载荷要到之后才提交。在这个窗口里
+// （dirty=false、saving=true）若锁定/退出触发 flushSave()，旧实现只推进世代号、
+// 不写盘 → 唯一一份最新内存载荷被作废，磁盘停在上一次，.bak 也是旧版（静默丢失）。
+// 注入点仍在 copyFile（备份复制完成、提交段尚未执行），断言此时正是 dirty=false+saving=true。
+
+test('M1b：备份复制后、提交前 flush（dirty=false + saving=true）最新数据必须落盘', async () => {
+  await withDeferredStore(async ({ file, store }) => {
+    // 基线 A 落盘（此时还没有 .bak）
+    store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    store.flushSave();
+    // 再改一次：B，等异步写开始
+    store.addDoc({ url: 'https://example.com/b', title: 'B' });
+
+    let injected = false;
+    let windowState = null;
+    const realCopyFile = fs.promises.copyFile;
+    fs.promises.copyFile = async (from, to, ...rest) => {
+      const result = await realCopyFile(from, to, ...rest);
+      if (!injected && String(to).includes('.bak')) {
+        injected = true;
+        // 记录注入瞬间的状态，确认命中的正是缺陷窗口
+        windowState = { dirty: store.dirty, saving: store.saving };
+        // 模拟锁定/退出/导入前的 flush
+        store.flushSave();
+      }
+      return result;
+    };
+    try {
+      await sleep(500);
+    } finally {
+      fs.promises.copyFile = realCopyFile;
+    }
+
+    assert.equal(injected, true, '注入点必须被触发');
+    assert.deepEqual(
+      windowState,
+      { dirty: false, saving: true },
+      '必须命中「dirty 已清、异步写仍在途」的窗口（否则用例没覆盖到 M1b）'
+    );
+    assert.equal(store.saving, false, '异步写应当已结束');
+
+    // 主文件必须是最新数据（B+A），不能停在旧版 A
+    const main = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.deepEqual(main.docs.map((d) => d.title), ['B', 'A'], 'flush 必须把最新内存数据写下去');
+    // .bak 仍是"上一次保存"（A）
+    const bak = JSON.parse(fs.readFileSync(store.backupFile, 'utf-8'));
+    assert.deepEqual(bak.docs.map((d) => d.title), ['A'], '.bak 应保持 flush 之前那一版');
+    // 无 tmp / 暂存备份残留
+    const leftovers = fs
+      .readdirSync(path.dirname(file))
+      .filter((n) => n.endsWith('.tmp') || n.endsWith('.next'));
+    assert.deepEqual(leftovers, []);
+  });
+});
+
+test('M1b 对照：cancelScheduledSave（reset 语义）期间的在途写仍然应当被丢弃', async () => {
+  await withDeferredStore(async ({ file, store }) => {
+    store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    store.flushSave();
+    store.addDoc({ url: 'https://example.com/b', title: 'B' });
+
+    let injected = false;
+    const realCopyFile = fs.promises.copyFile;
+    fs.promises.copyFile = async (from, to, ...rest) => {
+      const result = await realCopyFile(from, to, ...rest);
+      if (!injected && String(to).includes('.bak')) {
+        injected = true;
+        store.cancelScheduledSave(); // 数据即将整体作废：不写盘是有意为之
+      }
+      return result;
+    };
+    try {
+      await sleep(500);
+    } finally {
+      fs.promises.copyFile = realCopyFile;
+    }
+    assert.equal(injected, true);
+    // reset 语义：主文件保持 cancel 之前那一版（A），不会被在途载荷改成 A+B
+    const main = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.deepEqual(main.docs.map((d) => d.title), ['A']);
+  });
+});
+
+test('M1b：retryExhausted 之后 flushSave 仍必须落盘（显式兜底）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docvault-test-'));
+  const file = path.join(dir, 'library.json');
+  const state = { attempts: 0, failing: true };
+  const store = new Store(file, { deferSaves: true, codec: failingCodec(state), retryDelays: [20] });
+  try {
+    store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    await sleep(600); // 首发 + 1 次退避 → 放弃
+    assert.equal(store.retryExhausted, true);
+    assert.equal(fs.existsSync(file), false, '放弃自动重试期间不应有文件');
+
+    state.failing = false;
+    store.flushSave(); // 锁定/退出前的显式兜底
+    assert.equal(store.retryExhausted, false, '成功落盘后应恢复自动重试状态');
+    const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.deepEqual(data.docs.map((d) => d.title), ['A']);
+  } finally {
+    store.cancelScheduledSave();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M1b：flushSave 写失败时保留 dirty，后续 flush 仍能落盘', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docvault-test-'));
+  const file = path.join(dir, 'library.json');
+  const state = { attempts: 0, failing: true };
+  const store = new Store(file, { deferSaves: true, codec: failingCodec(state), retryDelays: [] });
+  try {
+    store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    // 清掉自动排期，只测显式 flush 的行为
+    store.cancelScheduledSave();
+    store.dirty = true;
+
+    assert.throws(() => store.flushSave(), /磁盘已满/);
+    assert.equal(store.dirty, true, '写失败后必须保留 dirty，不能顺带清掉待写状态');
+    assert.equal(fs.existsSync(file), false);
+
+    state.failing = false;
+    store.flushSave();
+    assert.equal(store.dirty, false);
+    const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.equal(data.docs.length, 1);
+  } finally {
+    store.cancelScheduledSave();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
