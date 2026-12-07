@@ -27,14 +27,27 @@ const {
 // 单个库文件的体积上限（超过视为损坏，原文件留档不删）
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
+// 防抖窗口：一次变更最多等这么久就落盘；连点操作会被合并成一次写。
+// 崩溃最多丢失这个窗口内的变更（.bak 与损坏留档机制不变）。
+const SAVE_DEBOUNCE_MS = 300;
+const DEBUG = process.env.DOCVAULT_DEBUG === '1';
+
 class Store extends LibraryStore {
   // options.codec：可选的编解码器 { encode(data)→Buffer, decode(Buffer)→object }。
   // 启用 U盾保护时由 Vault 提供（AES-256-GCM）；不传则保持明文 JSON，行为与旧版完全一致。
+  // options.deferSaves：true 时 mutation 不再逐次同步写盘，改为防抖合并 + 异步写
+  // （见 scheduleSave/saveAsync）；调用方必须在锁定/退出/换库前调用 flushSave()。
   constructor(file, options = {}) {
     super(emptyLibrary());
     this.file = file;
     this.backupFile = `${file}.bak`;
     this.codec = options.codec || null;
+    this.deferSaves = options.deferSaves === true;
+    this.dirty = false; // 有变更尚未落盘
+    this.saveTimer = null; // 防抖定时器
+    this.saving = false; // 异步写进行中
+    this.writeGen = 0; // 写世代：同步 flush 会作废在途异步写的 rename，防旧载荷覆盖新数据
+    this.saveStats = { count: 0, asyncCount: 0, lastMs: 0, totalMs: 0 }; // DOCVAULT_DEBUG=1 打点
   }
 
   // 读取磁盘数据；返回 { recovered: 'none'|'backup'|'reset' }
@@ -134,8 +147,12 @@ class Store extends LibraryStore {
 
   // 原子写入：先写 .tmp，再备份旧文件，最后 rename 覆盖
   // 文件权限固定 0600：文档库里的链接/备注可能是内部资料，不给同机其他用户读
+  // 同步版保留给三类场景：load() 修复、replaceStoreData（先写盘成功再承认）、
+  // flushSave（锁定/退出前）。日常 mutation 走 scheduleSave → saveAsync。
   save() {
     const tmp = `${this.file}.tmp`;
+    const started = DEBUG ? Date.now() : 0;
+    this.writeGen += 1; // 作废所有在途异步写：同步写永远代表更新的数据
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
       const payload = this.codec
@@ -159,10 +176,126 @@ class Store extends LibraryStore {
       } catch {
         /* 权限纠正失败可忽略 */
       }
+      this.#countSave(started);
     } catch (err) {
       console.error(`[store] 保存失败: ${err.message}`);
       throw new Error(`保存失败：${err.message}`);
     }
+  }
+
+  #countSave(started) {
+    this.saveStats.count += 1;
+    if (DEBUG) {
+      this.saveStats.lastMs = Date.now() - started;
+      this.saveStats.totalMs += this.saveStats.lastMs;
+      console.log(
+        `[store] save #${this.saveStats.count} 耗时 ${this.saveStats.lastMs}ms 累计 ${this.saveStats.totalMs}ms（async=${this.saveStats.asyncCount}）`
+      );
+    }
+  }
+
+  // ---------- 防抖 + 异步写盘 ----------
+
+  // mutation 统一入口：防抖模式下标记 dirty 并挂一个 300ms 的合并窗口；
+  // 非防抖模式（单测、旧行为）直接同步落盘。
+  scheduleSave() {
+    if (!this.deferSaves) {
+      this.save();
+      return;
+    }
+    this.dirty = true;
+    if (this.saveTimer !== null || this.saving) return; // 已有窗口在等/在写，写完后会补一轮
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.saveAsync();
+    }, SAVE_DEBOUNCE_MS);
+  }
+
+  markDirty() {
+    if (this.deferSaves) this.dirty = true;
+  }
+
+  // 异步原子写：与同步 save() 相同的「tmp → 备份 → rename → chmod」语义，
+  // 全部走 fs.promises，不阻塞主进程事件循环。
+  // 并发保护：写入前先领一个世代号（writeGen），rename 前再核对——
+  // 期间若发生过同步 flush（锁定/退出/换库，世代号已前进），本次在途写直接放弃，
+  // 避免"旧载荷后落盘覆盖新数据"。
+  saveAsync() {
+    if (!this.deferSaves || !this.dirty || this.saving) return Promise.resolve();
+    this.dirty = false;
+    this.saving = true;
+    const gen = (this.writeGen += 1);
+    const tmp = `${this.file}.${gen}.tmp`;
+    const started = DEBUG ? Date.now() : 0;
+    const stale = () => gen !== this.writeGen;
+    return (async () => {
+      await fs.promises.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
+      const payload = this.codec
+        ? this.codec.encode(this.data)
+        : `${JSON.stringify(this.data, null, 2)}\n`;
+      await fs.promises.writeFile(tmp, payload, {
+        encoding: this.codec ? undefined : 'utf-8',
+        mode: 0o600,
+      });
+      if (stale()) return; // 已被同步 flush 接管，丢弃这份载荷
+      try {
+        if (fs.existsSync(this.file)) await fs.promises.copyFile(this.file, this.backupFile);
+        await fs.promises.rename(tmp, this.file);
+      } catch {
+        // 与同步版一致的退化路径：rename 不可用时按 Buffer 直接覆盖
+        await fs.promises.writeFile(this.file, await fs.promises.readFile(tmp), { mode: 0o600 });
+        await fs.promises.rm(tmp, { force: true });
+      }
+      try {
+        await fs.promises.chmod(this.file, 0o600);
+      } catch {
+        /* 权限纠正失败可忽略 */
+      }
+    })()
+      .catch((err) => {
+        console.error(`[store] 异步保存失败: ${err.message}`);
+        this.dirty = true; // 数据没落盘，保持 dirty 等下一次调度/flush 重试
+      })
+      .then(() => {
+        this.saving = false;
+        fs.promises.rm(tmp, { force: true }).catch(() => {}); // 清理 stale 放弃时留下的 tmp
+        this.saveStats.asyncCount += 1;
+        this.#countSave(started);
+        // 写入期间又产生变更（或失败重试）：再挂一个防抖窗口
+        if (this.dirty && this.saveTimer === null && this.deferSaves) {
+          this.saveTimer = setTimeout(() => {
+            this.saveTimer = null;
+            this.saveAsync();
+          }, SAVE_DEBOUNCE_MS);
+        }
+      });
+  }
+
+  // 锁定 / 退出 / 换库前调用：清掉防抖窗口，把未落盘的变更同步写下去。
+  // 同步写会前进 writeGen，在途的异步写随之作废（不会覆盖这里写下的数据）。
+  flushSave() {
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (!this.deferSaves) return; // 非防抖模式下每次变更都已即时落盘
+    if (this.dirty) {
+      this.dirty = false;
+      this.save();
+    } else {
+      this.writeGen += 1; // 即使无变更也作废在途异步写，保证 flush 后磁盘状态以同步写为准
+    }
+  }
+
+  // 丢弃未落盘的调度（换库/重置前用：数据马上会被替换或清空，旧调度不能再写）。
+  // 注意：这会放弃 dirty 变更本身，只应在"内存数据即将整体作废"时调用。
+  cancelScheduledSave() {
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.dirty = false;
+    this.writeGen += 1; // 同样作废在途异步写，防止旧实例在换库后重建旧文件
   }
 
   // 暴露给渲染进程的快照（附带数据文件位置，便于用户备份）

@@ -206,6 +206,20 @@
       throw new Error('save() 未实现');
     }
 
+    // 写盘调度入口：所有 mutation 都调它而不是直接 save()。
+    // 默认实现 = 立即同步落盘，Android/Tauri 端（localStorage 写入本来就便宜、
+    // 且宿主里没有统一的"锁定/退出前 flush"生命周期钩子）保持旧行为不变；
+    // 桌面端 Store 覆写为「防抖合并 + 异步写」，并在锁定/退出/改库前 flushSave。
+    scheduleSave() {
+      this.save();
+    }
+
+    // 把尚未落盘的变更立刻写盘（子类覆写）。锁定/退出/换库前必须调用。
+    flushSave() {}
+
+    // 只标记"有变更未落盘"、不触发写盘（子类覆写）。用于 touchDoc 这类可降频的变更。
+    markDirty() {}
+
     // 暴露给界面的快照（子类可以附加文件位置等信息）
     snapshot() {
       return {
@@ -270,7 +284,7 @@
         openCount: 0,
       };
       this.data.docs.unshift(doc);
-      this.save();
+      this.scheduleSave();
       return doc;
     }
 
@@ -321,7 +335,7 @@
         }
       }
       doc.updatedAt = Date.now();
-      this.save();
+      this.scheduleSave();
       return doc;
     }
 
@@ -329,17 +343,21 @@
       const idx = this.data.docs.findIndex((d) => d.id === id);
       if (idx === -1) throw new Error('文档不存在，可能已被删除');
       const [removed] = this.data.docs.splice(idx, 1);
-      this.save();
+      this.scheduleSave();
       return removed;
     }
 
-    // 打开文档时记一笔，用于"最近打开"
-    touchDoc(id) {
+    // 打开文档时记一笔，用于"最近打开"。
+    // options.persist === false：只改内存并标记 dirty，不调度写盘——
+    // 桌面端用它把同一文档 5 秒内的反复打开合并成一次落盘（计数不丢：
+    // flushSave/下一次任何写盘都会带上）。
+    touchDoc(id, options = {}) {
       const doc = this.data.docs.find((d) => d.id === id);
       if (!doc) return null;
       doc.openedAt = Date.now();
       doc.openCount += 1;
-      this.save();
+      if (options.persist === false) this.markDirty();
+      else this.scheduleSave();
       return doc;
     }
 
@@ -356,7 +374,7 @@
         createdAt: Date.now(),
       };
       this.data.folders.push(folder);
-      this.save();
+      this.scheduleSave();
       return folder;
     }
 
@@ -366,7 +384,7 @@
       const folderName = cleanText(name, LIMITS.folderName);
       if (!folderName) throw new Error('文件夹名不能为空');
       folder.name = folderName;
-      this.save();
+      this.scheduleSave();
       return folder;
     }
 
@@ -382,7 +400,7 @@
       if (mode === 'cascade') {
         this.data.folders = this.data.folders.filter((f) => !ids.includes(f.id));
         this.data.docs = this.data.docs.filter((d) => !ids.includes(d.folderId));
-        this.save();
+        this.scheduleSave();
         return {
           mode,
           removedFolders: ids.length,
@@ -397,7 +415,7 @@
         if (ids.includes(doc.folderId)) doc.folderId = null;
       }
       this.data.folders = this.data.folders.filter((f) => f.id !== id);
-      this.save();
+      this.scheduleSave();
       return {
         mode,
         removedFolders: 1,

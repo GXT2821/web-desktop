@@ -63,6 +63,10 @@ const IDLE_MINUTES = Math.max(1, Number(process.env.DOCVAULT_IDLE_MINUTES) || 10
 // 用户再编辑一次就把新库写盘、原库只剩一代 .bak。
 function replaceStoreData(next) {
   if (!store) throw new Error('数据层未就绪');
+  // 先把防抖窗口里未落盘的旧变更 flush 掉并作废在途异步写，
+  // 否则替换后的 300ms 内旧调度还会再写一次盘（写的是新数据，无害但多余），
+  // 失败回滚场景下还可能把回滚前的数据落下去。
+  store.flushSave();
   const previous = store.data;
   store.data = next;
   try {
@@ -75,11 +79,19 @@ function replaceStoreData(next) {
 }
 
 // 打开数据层（仅在解锁状态调用）：按保护开关选择明文/加密文件
+// deferSaves：日常变更防抖合并 + 异步写盘（300ms 窗口）；
+// 锁定（doLock）、退出（before-quit）、启用/停用/重置/导入换库前都会 flushSave/cancel。
 function openStore() {
+  // 防御：换库前作废旧实例的防抖调度，避免旧定时器在切换后重建旧文件
+  // （正常路径下调用方已 flush/cancel，这里只是兜底）。
+  if (store) store.cancelScheduledSave();
   const file = vault.isEnabled()
     ? path.join(DATA_DIR, 'library.enc')
     : path.join(DATA_DIR, 'library.json');
-  store = new Store(file, vault.isEnabled() ? { codec: vault.codec() } : {});
+  store = new Store(file, {
+    ...(vault.isEnabled() ? { codec: vault.codec() } : {}),
+    deferSaves: true,
+  });
   return store.load();
 }
 
@@ -490,8 +502,15 @@ function registerIpc() {
     store.deleteDoc(id);
     return snapshot();
   });
+  // 打开计数降频：同一文档 5 秒内反复打开只落盘一次（内存计数每次都加，
+  // dirty 标记保证退出/锁定 flush 时不丢）。开关文档标签的高频场景不再次次触发写盘。
+  const TOUCH_MERGE_MS = 5000;
+  const lastTouchAt = new Map();
   handle('doc:touch', ({ id } = {}) => {
-    store.touchDoc(id);
+    const now = Date.now();
+    const persist = now - (lastTouchAt.get(id) || 0) >= TOUCH_MERGE_MS;
+    lastTouchAt.set(id, now);
+    store.touchDoc(id, { persist });
     return snapshot();
   });
   handle('doc:auto-title', ({ id, title } = {}) => {
@@ -696,6 +715,15 @@ function doLock(reason) {
   const recovering = vault.state === 'recovery';
   // recovery 虽然 isLocked() 也算 true，但 DEK 已在内存，必须同样清掉并退回锁定
   if (!recovering && vault.isLocked()) return;
+  // 锁定会清掉内存数据与 DEK：防抖窗口里未落盘的变更必须先写下去，否则直接丢失。
+  // flush 失败（磁盘满/被拔出）不阻止锁定——安全优先，错误已由 save() 记日志。
+  if (store) {
+    try {
+      store.flushSave();
+    } catch (err) {
+      console.error(`[vault] 锁定前落盘失败：${err.message}`);
+    }
+  }
   for (const entry of downloads.snapshot()) {
     if (entry.state === 'progressing') downloads.cancel(entry.id);
   }
@@ -883,11 +911,16 @@ function registerVaultIpc() {
       })).path;
     }
     if (!usedPath) throw new Error('请先选择或创建一枚令牌');
+    // 迁移用的是内存里的 store.data，先 flush 保证磁盘明文库与内存一致，
+    // 迁移失败回退明文时用户看到的仍是完整数据
+    store.flushSave();
     const result = await vault.enroll({ tokenPath: usedPath, pin: free ? '' : pin, library: store.data });
     // 会话（最近打开的标签页）也要跟着迁移：先读明文，再以上面的 DEK 写成 session.enc，
     // 最后 wipe 掉 session.json。之前只迁了 library，明文会话会一直留到下次切标签。
     const pendingSession = sessionStore ? sessionStore.loadPlain() : null;
     if (pendingSession) sessionStore.save(pendingSession);
+    // 作废旧明文 store 的防抖调度：wipe 之后若旧定时器再触发，会把明文 library.json 重建出来
+    store.cancelScheduledSave();
     wipePlaintextLibrary();
     openStore(); // 切换到 library.enc（load 会再校验一次密文）
     // 启用后系统菜单要立刻从"启用 U盾保护…"变成"锁定 / 令牌管理 / 停用"，
@@ -914,6 +947,8 @@ function registerVaultIpc() {
   handleVault('vault:reset', ({ confirm, deleteToken } = {}) => {
     if (confirm !== '重置') throw new Error('请按提示输入「重置」两个字');
     if (vault.isEnabled() && vault.isLocked()) throw new Error('请先解锁后再重置');
+    // 数据马上要整体清空：作废防抖调度，防止旧定时器在删除后把 library.json/enc 重建出来
+    if (store) store.cancelScheduledSave();
     for (const entry of downloads.snapshot()) {
       if (entry.state === 'progressing') downloads.cancel(entry.id);
     }
@@ -949,6 +984,9 @@ function registerVaultIpc() {
     const tokenInfo = vault.boundTokenInfo();
     // 停用前先把加密会话读出来（解锁态才读得到），停用后以明文写回
     const pendingSession = sessionStore ? sessionStore.load() : null;
+    // vault.disable 从磁盘上的 library.enc 解码出要转明文的数据：
+    // 必须先把防抖窗口里的变更 flush 进密文，否则最近 300ms 的编辑会在停用后丢失
+    if (store) store.flushSave();
     const plain = await vault.disable({
       pin,
       persist: async (library) => {
@@ -1291,5 +1329,13 @@ if (!gotLock) {
   // 退出流程里不要因为窗口关闭再触发"锁定→新建锁定窗口"，否则应用退不掉
   app.on('before-quit', () => {
     app.isQuitting = true;
+    // 防抖窗口里未落盘的变更在进程退出前必须写下去（同步 flush）
+    if (store) {
+      try {
+        store.flushSave();
+      } catch (err) {
+        console.error(`[store] 退出前落盘失败：${err.message}`);
+      }
+    }
   });
 }

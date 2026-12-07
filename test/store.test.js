@@ -640,3 +640,65 @@ test('exportPayload 只导出可移植的数据，且能被 sanitize 原样读�
     assert.ok(fs.existsSync(store.file));
   });
 });
+
+// ---------- 防抖写盘（deferSaves，桌面端主进程使用） ----------
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// 防抖窗口 300ms（见 src/store.js SAVE_DEBOUNCE_MS），测试统一等 450ms 让窗口关闭
+function withDeferredStore(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docvault-test-'));
+  const file = path.join(dir, 'library.json');
+  const store = new Store(file, { deferSaves: true });
+  return Promise.resolve(fn({ dir, file, store })).finally(() => {
+    store.cancelScheduledSave();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+}
+
+test('deferSaves：变更后不立即写盘，flushSave 立刻落盘', async () => {
+  await withDeferredStore(({ file, store }) => {
+    store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    assert.equal(fs.existsSync(file), false, '防抖窗口内不应写盘');
+    store.flushSave();
+    assert.ok(fs.existsSync(file), 'flushSave 后必须落盘');
+    const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.equal(data.docs.length, 1);
+  });
+});
+
+test('deferSaves：防抖窗口内的多次变更合并为一次写盘', async () => {
+  await withDeferredStore(async ({ file, store }) => {
+    store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    store.addDoc({ url: 'https://example.com/b', title: 'B' });
+    store.addDoc({ url: 'https://example.com/c', title: 'C' });
+    await sleep(450);
+    assert.equal(store.saveStats.count, 1, '三次变更应只触发一次写盘');
+    const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.equal(data.docs.length, 3);
+  });
+});
+
+test('deferSaves：touchDoc persist:false 只标脏，flushSave 时不丢计数', async () => {
+  await withDeferredStore(({ file, store }) => {
+    const doc = store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    store.flushSave();
+    store.touchDoc(doc.id, { persist: false });
+    store.touchDoc(doc.id, { persist: false });
+    const onDisk = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.equal(onDisk.docs[0].openCount, 0, '降频窗口内不应写盘');
+    store.flushSave();
+    const flushed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.equal(flushed.docs[0].openCount, 2, '内存计数必须在 flush 时完整落盘');
+  });
+});
+
+test('deferSaves：cancelScheduledSave 丢弃未落盘变更（换库/重置语义）', async () => {
+  await withDeferredStore(async ({ file, store }) => {
+    store.addDoc({ url: 'https://example.com/a', title: 'A' });
+    store.cancelScheduledSave();
+    await sleep(450);
+    assert.equal(fs.existsSync(file), false, '取消后不应再写盘');
+    assert.equal(store.saveStats.count, 0);
+  });
+});
