@@ -9,6 +9,8 @@
 
   const Icons = window.Icons;
   const { el, clear, hostOf } = window.Dom;
+  // 下载面板的纯逻辑（体积/文案/百分比/结构签名）：见 src/downloads-ui.js
+  const DlUi = window.DownloadsUi;
 
   const dom = {};
   const tabs = [];
@@ -578,25 +580,7 @@
   // ==================== 下载 ====================
   let dlItems = [];
 
-  function formatSize(bytes) {
-    const n = Number(bytes) || 0;
-    if (n <= 0) return '';
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
-    if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-    return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
-  }
-
-  function dlStateText(entry) {
-    if (entry.state === 'progressing') {
-      const done = formatSize(entry.received);
-      const total = formatSize(entry.total);
-      return total ? `下载中 ${done} / ${total}` : `下载中 ${done}`;
-    }
-    if (entry.state === 'completed') return `已完成 · ${formatSize(entry.received) || '已保存'}`;
-    if (entry.state === 'cancelled') return '已取消';
-    return '下载失败';
-  }
+  const dlStateText = (entry) => DlUi.stateText(entry);
 
   function dlAction(icon, title, onClick) {
     return el('button', { class: 'icon-btn', type: 'button', title, 'aria-label': title, onclick: onClick }, [
@@ -604,45 +588,80 @@
     ]);
   }
 
-  function renderDownloads(all) {
-    if (Array.isArray(all)) dlItems = all;
-    const active = dlItems.filter((entry) => entry.state === 'progressing').length;
-    dom.dlBtn.classList.toggle('active', active > 0);
-    dom.dlBadge.hidden = active === 0;
-    dom.dlBadge.textContent = active > 1 ? String(active) : '';
+  // 下载面板增量更新：进度推送（默认 300ms 一次）只改对应行的进度条宽度与状态文字，
+  // 只有"列表结构真的变了"（新增/完成/取消/清除、顺序变化）才整表重建。
+  const dlRows = new Map(); // id → { row, meta, fill }
+  let dlStructure = null; // 列表结构签名，null 表示需要重建
 
+  const dlStructureOf = (list) => DlUi.structureOf(list);
+  const dlPercent = (entry) => DlUi.percentOf(entry);
+
+  function buildDownloadRow(entry) {
+    const ops = el('div', { class: 'dl-ops' });
+    if (entry.state === 'progressing') {
+      ops.append(dlAction('close', '取消下载', () => window.api.downloadsCancel(entry.id).catch(noop)));
+    } else if (entry.exists) {
+      ops.append(dlAction('folderOpen', '在访达中显示', () => window.api.downloadsReveal(entry.id).catch(noop)));
+      ops.append(dlAction('external', '打开文件', () => window.api.downloadsOpen(entry.id).catch((err) => Library.toast(err.message, true))));
+    }
+
+    const meta = el('span', { class: `dl-meta${entry.state === 'interrupted' ? ' dl-state-err' : ''}`, text: dlStateText(entry) });
+    const row = el('div', { class: 'dl-item', title: entry.path || entry.filename }, [
+      el('span', { class: 'dl-name', text: entry.filename }),
+      ops,
+      meta,
+    ]);
+
+    let fill = null;
+    if (entry.state === 'progressing') {
+      const bar = el('div', { class: 'dl-bar' }, [el('i')]);
+      fill = bar.firstElementChild;
+      const percent = dlPercent(entry);
+      if (percent) fill.style.width = percent;
+      else bar.classList.add('indeterminate');
+      row.append(bar);
+    }
+    return { row, meta, fill };
+  }
+
+  function rebuildDownloads() {
+    dlRows.clear();
     clear(dom.dlList);
     if (dlItems.length === 0) {
       dom.dlList.append(el('p', { class: 'dl-empty', text: '还没有下载记录' }));
       return;
     }
-
     for (const entry of dlItems) {
-      const ops = el('div', { class: 'dl-ops' });
-      if (entry.state === 'progressing') {
-        ops.append(dlAction('close', '取消下载', () => window.api.downloadsCancel(entry.id).catch(noop)));
-      } else if (entry.exists) {
-        ops.append(dlAction('folderOpen', '在访达中显示', () => window.api.downloadsReveal(entry.id).catch(noop)));
-        ops.append(dlAction('external', '打开文件', () => window.api.downloadsOpen(entry.id).catch((err) => Library.toast(err.message, true))));
-      }
+      const parts = buildDownloadRow(entry);
+      dlRows.set(entry.id, parts);
+      dom.dlList.append(parts.row);
+    }
+  }
 
-      const row = el('div', { class: 'dl-item', title: entry.path || entry.filename }, [
-        el('span', { class: 'dl-name', text: entry.filename }),
-        ops,
-        el('span', { class: `dl-meta${entry.state === 'interrupted' ? ' dl-state-err' : ''}`, text: dlStateText(entry) }),
-      ]);
+  function renderDownloads(all) {
+    if (Array.isArray(all)) dlItems = all;
+    const active = DlUi.activeCount(dlItems);
+    dom.dlBtn.classList.toggle('active', active > 0);
+    dom.dlBadge.hidden = active === 0;
+    dom.dlBadge.textContent = active > 1 ? String(active) : '';
 
-      if (entry.state === 'progressing') {
-        const bar = el('div', { class: 'dl-bar' }, [el('i')]);
-        const fill = bar.firstElementChild;
-        if (entry.total > 0) {
-          fill.style.width = `${Math.min(100, Math.round((entry.received / entry.total) * 100))}%`;
-        } else {
-          bar.classList.add('indeterminate');
-        }
-        row.append(bar);
+    const signature = dlStructureOf(dlItems);
+    if (signature !== dlStructure) {
+      dlStructure = signature;
+      rebuildDownloads();
+      return;
+    }
+
+    // 结构没变：进度条推进只改宽度/文字，不动 DOM 结构
+    for (const entry of dlItems) {
+      const parts = dlRows.get(entry.id);
+      if (!parts) continue;
+      const text = dlStateText(entry);
+      if (parts.meta.textContent !== text) parts.meta.textContent = text;
+      if (parts.fill) {
+        const percent = dlPercent(entry);
+        if (percent) parts.fill.style.width = percent;
       }
-      dom.dlList.append(row);
     }
   }
 
