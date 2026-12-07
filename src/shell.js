@@ -780,6 +780,10 @@
   }
 
   async function boot() {
+    // 先亮骨架屏：数据层与页面加载并行时不再白屏（见 main.js startUnlocked）
+    document.body.classList.add('booting');
+    // 启动打点（性能测量脚本 scripts/bench-ui.js 读取；不影响功能）
+    window.__bootMarks = { skeletonAt: performance.now() };
     cacheDom();
     Icons.hydrate(document);
     bindSidebar();
@@ -826,17 +830,25 @@
     // 网页标签获得焦点时，快捷键由主进程转发过来
     window.api.onShortcut((key) => handleShortcut(key));
 
-    await Library.init({
-      openDoc,
-      showLibrary: () => activate(libraryTab),
-      onLibrary: (snapshot) => {
-        lib = snapshot;
-        syncTabLabels();
-      },
-    });
-
-    // 库数据就绪后再恢复标签（createWebTab 会用到库里的标题/自动补全逻辑）
-    await restoreSession();
+    // 两条链并行：库数据（IPC → 索引 → 首屏渲染）与会话恢复（只依赖 session:get）。
+    // 恢复出来的标签先用会话里存的标题，库数据到达后 onLibrary → syncTabLabels 补齐。
+    try {
+      await Promise.all([
+        Library.init({
+          openDoc,
+          showLibrary: () => activate(libraryTab),
+          onLibrary: (snapshot) => {
+            lib = snapshot;
+            syncTabLabels();
+          },
+        }),
+        restoreSession(),
+      ]);
+    } finally {
+      // 无论成功与否都要撤掉骨架屏，否则读库失败时界面会一直停在占位状态
+      document.body.classList.remove('booting');
+      if (window.__bootMarks) window.__bootMarks.interactiveAt = performance.now();
+    }
   }
 
   boot();

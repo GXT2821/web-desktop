@@ -1066,6 +1066,53 @@ svg {
   overflow-y: auto;
 }
 
+/* ===== 启动骨架屏 ===== */
+/* 默认不显示；只有 body.booting（shell.js 启动时加上）期间覆盖列表区。
+   数据到位后移除 class，骨架屏整体消失，不会留下占位高度。 */
+.boot-skeleton {
+  display: none;
+}
+
+body.booting .boot-skeleton {
+  display: block;
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  padding: 22px 20px;
+  background: var(--bg);
+}
+
+body.booting .boot-line,
+body.booting .boot-card {
+  background: linear-gradient(90deg, rgba(28, 28, 60, 0.06), rgba(28, 28, 60, 0.12), rgba(28, 28, 60, 0.06));
+  border-radius: 8px;
+  animation: boot-pulse 1.15s ease-in-out infinite;
+}
+
+body.booting .boot-line-title {
+  width: 148px;
+  height: 20px;
+}
+
+body.booting .boot-line-sub {
+  width: 96px;
+  height: 12px;
+  margin-top: 10px;
+  opacity: 0.8;
+}
+
+body.booting .boot-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(272px, 1fr));
+  gap: 12px;
+  margin-top: 26px;
+}
+
+body.booting .boot-card {
+  height: 108px;
+  border-radius: 12px;
+}
+
 .webview-wrap webview {
   position: absolute;
   inset: 0;
@@ -1593,6 +1640,16 @@ svg {
   from {
     opacity: 0;
     transform: translateY(6px);
+  }
+}
+
+/* 启动骨架屏：只做透明度/位移（合成层属性），不触发布局 */
+@keyframes boot-pulse {
+  0%, 100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
   }
 }
 /* ===== 下载 ===== */

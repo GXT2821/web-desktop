@@ -1303,6 +1303,9 @@
   // ==================== 轻提示 ====================
   let toastTimer = null;
   function toast(message, isError = false) {
+    // 启动期（shell.js 并行恢复会话时可能早于 init）dom 还没缓存好：静默跳过，
+    // 提示本身不影响数据；不能让 toast 抛错把整条启动链带崩。
+    if (!dom.toastWrap) return;
     clear(dom.toastWrap);
     dom.toastWrap.append(el('div', { class: `toast${isError ? ' error' : ''}`, text: message }));
     clearTimeout(toastTimer);

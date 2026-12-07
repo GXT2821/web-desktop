@@ -120,6 +120,20 @@
       <div class="content" id="content">
         <!-- 文档库列表（固定标签页，不可关闭） -->
         <section class="view" id="libraryView">
+          <!-- 启动骨架屏：数据层还在读盘时先给一个结构占位，避免白屏。
+               Library.init 完成后 shell.js 会移除 body.booting，本块随即隐藏。 -->
+          <div class="boot-skeleton" id="bootSkeleton" aria-hidden="true">
+            <div class="boot-line boot-line-title"></div>
+            <div class="boot-line boot-line-sub"></div>
+            <div class="boot-cards">
+              <div class="boot-card"></div>
+              <div class="boot-card"></div>
+              <div class="boot-card"></div>
+              <div class="boot-card"></div>
+              <div class="boot-card"></div>
+              <div class="boot-card"></div>
+            </div>
+          </div>
           <header class="list-head">
             <div class="list-head-text">
               <h1 class="list-title" id="listTitle">全部文档</h1>

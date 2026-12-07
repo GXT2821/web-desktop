@@ -404,10 +404,35 @@ function trustedSender(event) {
   return null;
 }
 
+// 启动期"数据层就绪"闸门：建窗口与加载库并行时，所有数据类 IPC 先在这里排队。
+// 未在加载中时是已 resolve 的 Promise，await 一次几乎没有开销。
+let storeReadyPromise = Promise.resolve();
+let storeReadyRelease = null;
+
+function beginStoreLoad() {
+  storeReadyPromise = new Promise((resolve) => {
+    storeReadyRelease = resolve;
+  });
+}
+
+function endStoreLoad() {
+  if (storeReadyRelease) {
+    const release = storeReadyRelease;
+    storeReadyRelease = null;
+    release();
+  }
+  storeReadyPromise = Promise.resolve();
+}
+
+const waitStoreReady = () => storeReadyPromise;
+
 // 数据类通道：必须来自主窗口，且保险库处于解锁状态
 function handle(channel, fn) {
   ipcMain.handle(channel, async (event, payload) => {
-    if (trustedSender(event) !== 'main' || !store || (vault.isEnabled() && vault.isLocked())) {
+    if (trustedSender(event) !== 'main') return { ok: false, error: '文档库已锁定' };
+    // 启动期数据层可能还在加载：在这里等，而不是直接报"已锁定"
+    if (storeReadyRelease) await waitStoreReady();
+    if (!store || (vault.isEnabled() && vault.isLocked())) {
       return { ok: false, error: '文档库已锁定' };
     }
     try {
@@ -694,14 +719,23 @@ function startUnlocked() {
     return;
   }
   pendingEnter = false;
-  const result = openStore();
-  mainWindow = createMainWindow();
+  // 启动并行：先建窗口（渲染层立刻画出骨架屏），再打开数据层。
+  // 页面加载与 JSON 解析/清洗在两条链上同时进行；这期间渲染层的 library:get
+  // 会挂在 storeReady 上排队，拿到的一定是已加载完的库，不会读到空数据。
+  beginStoreLoad();
+  let result;
+  try {
+    mainWindow = createMainWindow();
+    result = openStore();
+  } finally {
+    endStoreLoad(); // 无论成功失败都要放行等待者，否则界面会永远停在骨架屏
+  }
   if (lockWindow && !lockWindow.isDestroyed()) lockWindow.destroy();
   lockWindow = null;
   // 解锁后重建菜单：恢复流程里可能新增/解绑过令牌，菜单上的"令牌管理（N 枚）"要跟上
   setupMenu();
 
-  if (result.recovered !== 'none') {
+  if (result && result.recovered !== 'none') {
     const message = result.recovered === 'backup'
       ? '数据文件读取失败，已从备份恢复。建议检查该文件是否被外部程序改坏。'
       : '数据文件无法读取，已重建为空库；原文件已改名留档在同一目录，不会被覆盖。';

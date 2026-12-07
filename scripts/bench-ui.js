@@ -189,7 +189,8 @@ async function main() {
   const shell = await connect('shell.html');
   await waitFor(() => shell.evaluate(`document.querySelector('.side-foot').textContent.includes('条记录')`), 40000);
   const coldStartToShellMs = Date.now() - startedAt;
-  log(`首屏就绪：${coldStartToShellMs}ms`);
+  const bootMarks = await shell.evaluate('window.__bootMarks || null');
+  log(`首屏就绪：${coldStartToShellMs}ms（页面内打点：${JSON.stringify(bootMarks)}）`);
 
   // 首屏 DOM 规模（等两个 rAF 让首批渲染落定）
   const firstPaint = await shell.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(${COUNT_DOM}))))`);
@@ -300,6 +301,8 @@ async function main() {
     docs: seeded.docs,
     starSeeded: seeded.starred,
     coldStartToShellMs,
+    pageSkeletonAtMs: bootMarks ? Math.round(bootMarks.skeletonAt) : null,
+    pageInteractiveAtMs: bootMarks && bootMarks.interactiveAt ? Math.round(bootMarks.interactiveAt) : null,
     firstBatchCards: firstPaint.cards,
     nodesAfterFirstPaint: firstPaint.nodes,
     appendAfterScrollMs: scrollResult.ms,
