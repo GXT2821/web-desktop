@@ -8,7 +8,8 @@
   'use strict';
 
   const Icons = window.Icons;
-  const { el, clear, hostOf } = window.Dom;
+  // DOM 工厂与格式化工具来自 src/ui-kit.js（与 library.js / Android 端共用同一份实现）
+  const { el, clear, hostOf } = window.UiKit;
   // 下载面板的纯逻辑（体积/文案/百分比/结构签名）：见 src/downloads-ui.js
   const DlUi = window.DownloadsUi;
 
@@ -259,6 +260,9 @@
 
   // ---- 标签溢出：不滚动、不显示滚动条；最早的隐藏，右上下拉按钮里找回 ----
   const TAB_GAP = 6;
+  // 标签宽度缓存：tab → { label, width }（label 变了或窗口/字体变化时失效）
+  const tabWidthCache = new Map();
+  const invalidateTabWidths = () => tabWidthCache.clear();
   let overflowHidden = [];
   let overflowMenuEl = null;
   let overflowCleanup = null;
@@ -354,11 +358,28 @@
       return;
     }
 
-    // 量宽度期间禁止 flex 压缩，否则挤在一起时量到的是"被压扁的宽度"，
-    // 排布结果就会偏；隐藏态宽度为 0，所以先全部显示再量
-    dom.tabbar.classList.add('measuring');
-    const widths = new Map(tabs.map((t) => [t, t.tabEl.offsetWidth + TAB_GAP]));
-    dom.tabbar.classList.remove('measuring');
+    // 宽度缓存：标签宽度只取决于标题文字（固定字号/内边距），标题不变就不用再量。
+    // 每次重排都读 offsetWidth 会强制一次同步布局（E16），开/关标签、切视图都触发。
+    // 缓存失效时机：标题变化（page-title-updated/库标题同步）、窗口/字体变化（见下方监听）。
+    const widths = new Map();
+    const needMeasure = [];
+    for (const tab of tabs) {
+      const cached = tabWidthCache.get(tab);
+      if (cached && cached.label === tab.label.textContent) widths.set(tab, cached.width);
+      else needMeasure.push(tab);
+    }
+
+    if (needMeasure.length) {
+      // 量宽度期间禁止 flex 压缩，否则挤在一起时量到的是"被压扁的宽度"，
+      // 排布结果就会偏；隐藏态宽度为 0，所以先全部显示再量
+      dom.tabbar.classList.add('measuring');
+      for (const tab of needMeasure) {
+        const width = tab.tabEl.offsetWidth + TAB_GAP;
+        widths.set(tab, width);
+        tabWidthCache.set(tab, { label: tab.label.textContent, width });
+      }
+      dom.tabbar.classList.remove('measuring');
+    }
 
     // 可用宽度就是标签区自身（下拉按钮是它的兄弟节点，不占它的宽度，不能再扣一次）
     const budget = dom.tabbar.clientWidth;
@@ -480,6 +501,7 @@
     const idx = tabs.indexOf(item);
     if (idx === -1) return;
     tabs.splice(idx, 1);
+    tabWidthCache.delete(item);
     item.tabEl.remove();
     item.viewEl.remove(); // 移除 <webview> 会销毁对应 guest，链接与登录态仍留在 session 里
     if (activeTab === item) activate(tabs[Math.min(idx, tabs.length - 1)] || libraryTab);
@@ -844,10 +866,21 @@
       }
     });
     dom.tabOverflowBtn.addEventListener('click', () => (overflowMenuEl ? closeOverflowMenu() : openOverflowMenu()));
-    window.addEventListener('resize', scheduleRelayout);
+    window.addEventListener('resize', () => {
+      // 窗口尺寸变化可能改变标签的自然宽度（字号缩放等），缓存先作废
+      invalidateTabWidths();
+      scheduleRelayout();
+    });
     // 标签区宽度变化的兜底来源（按钮显隐、动作区变化等都可能改变可用宽度）
     if (typeof ResizeObserver === 'function') {
       new ResizeObserver(scheduleRelayout).observe(dom.tabbar);
+    }
+    // 字体加载完成前量到的宽度会偏小，加载后作废缓存重量一次
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => {
+        invalidateTabWidths();
+        scheduleRelayout();
+      }).catch(() => {});
     }
 
     // 切到别的应用时同理：把 hover 定时器掐掉，回来不会看到"无故弹出"的卡片

@@ -1575,6 +1575,18 @@ body.booting .boot-card {
   color: var(--danger);
 }
 
+/* 覆盖导入的二次确认提示（替代原生 window.confirm） */
+.import-warn {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+  background: rgba(185, 28, 28, 0.06);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--danger);
+}
+
 .field-row {
   display: flex;
   gap: 12px;
