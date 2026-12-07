@@ -191,6 +191,7 @@
     const recentDocs = [];
     const unfiledDocs = [];
     const haystacks = new Map();
+    const tagsLower = new Map(); // docId → Set(小写标签)，标签筛选免每次现建 Set
 
     for (const folder of lib.folders) {
       folderById.set(folder.id, folder);
@@ -229,6 +230,7 @@
       }
       // 每条文档只在重建索引时拼一次检索串（P1-2 搜索直接查表，不再逐击键全量拼串）
       haystacks.set(doc.id, `${doc.title}\n${doc.url}\n${doc.note}\n${doc.tags.join(' ')}`.toLowerCase());
+      tagsLower.set(doc.id, new Set(doc.tags.map((tag) => tag.toLowerCase())));
     }
 
     return {
@@ -242,6 +244,7 @@
       recentDocs,
       unfiledDocs,
       haystacks,
+      tagsLower,
       scopeCache: new Map(),
     };
   }
@@ -284,9 +287,18 @@
     );
   }
 
+  // 搜索：检索串在 buildIndex 时按文档拼好一次（haystacks），这里只做查表 + includes，
+  // 不再每条文档现拼 `title\nurl\nnote\ntags` 再 toLowerCase（旧实现每次击键 N 次临时字符串分配）。
+  // 中文按子串匹配（与旧行为完全一致），不需要分词；多个关键词之间是「同时包含」。
   function matchesQuery(doc, query) {
     if (!query) return true;
-    const haystack = `${doc.title}\n${doc.url}\n${doc.note}\n${doc.tags.join(' ')}`.toLowerCase();
+    const haystack = index.haystacks.get(doc.id);
+    if (haystack === undefined) {
+      // 索引里没有（不该发生，delta 路径也会重建索引）：退回现拼，保证不漏结果
+      return `${doc.title}\n${doc.url}\n${doc.note}\n${doc.tags.join(' ')}`
+        .toLowerCase()
+        .includes(query.toLowerCase());
+    }
     return query
       .toLowerCase()
       .split(/\s+/)
@@ -296,7 +308,7 @@
 
   function matchesTags(doc) {
     if (state.tags.size === 0) return true;
-    const owned = new Set(doc.tags.map((t) => t.toLowerCase()));
+    const owned = index.tagsLower.get(doc.id) || new Set(doc.tags.map((t) => t.toLowerCase()));
     for (const tag of state.tags) if (!owned.has(tag)) return false; // 多标签 = 同时满足
     return true;
   }
@@ -879,13 +891,25 @@
     ]);
   }
 
+  // 卡片上显示的两行元信息与完整 tooltip：docCard 与局部更新（patchCard）共用，
+  // 保证"原地改"和"重建"出来的文字完全一致。
+  function cardMeta(doc) {
+    return [
+      `添加于 ${fmtTime(doc.createdAt)}`,
+      doc.openedAt ? `上次打开 ${fmtTime(doc.openedAt)}` : '还没打开过',
+    ];
+  }
+
+  function cardTooltip(doc) {
+    return `${doc.title}\n${doc.url}\n添加于 ${fmtTime(doc.createdAt)} · 打开 ${doc.openCount} 次${doc.openedAt ? ` · 上次打开 ${fmtTime(doc.openedAt)}` : ''}`;
+  }
+
   function docCard(doc) {
     const host = hostOf(doc.url);
     const avatar = el('span', { class: 'avatar', text: (host.charAt(0) || '?').toUpperCase() });
     avatar.style.setProperty('--hue', String(hueOf(host)));
 
-    const meta = [`添加于 ${fmtTime(doc.createdAt)}`];
-    meta.push(doc.openedAt ? `上次打开 ${fmtTime(doc.openedAt)}` : '还没打开过');
+    const meta = cardMeta(doc);
 
     const hostLine = el('div', { class: 'doc-host' }, [host]);
     if (!doc.folderId) hostLine.append(el('span', { class: 'badge-unfiled', text: '未分类' }));
@@ -895,7 +919,7 @@
       tabindex: '0',
       dataset: { id: doc.id },
       // 卡片空间有限，完整信息放 tooltip
-      title: `${doc.title}\n${doc.url}\n添加于 ${fmtTime(doc.createdAt)} · 打开 ${doc.openCount} 次${doc.openedAt ? ` · 上次打开 ${fmtTime(doc.openedAt)}` : ''}`,
+      title: cardTooltip(doc),
     }, [
       el('div', { class: 'doc-top' }, [
         avatar,
@@ -1359,6 +1383,46 @@
       // 这条还没被分批渲染出来：只更新数据，DOM 等滚到它时自然用新数据
       return;
     }
+    patchCard(card, prev, doc);
+  }
+
+  // 卡片原地更新：星标/打开记录这类只影响一两个属性时，只改对应节点，
+  // 不重建整张卡片（键盘焦点不丢，DOM 变动最小）。其他字段变化才整卡替换。
+  function patchCard(card, prev, doc) {
+    const onlyStar = prev
+      && prev.star !== doc.star
+      && prev.title === doc.title
+      && prev.url === doc.url
+      && prev.note === doc.note
+      && prev.folderId === doc.folderId
+      && prev.openedAt === doc.openedAt
+      && prev.openCount === doc.openCount
+      && sameTags(prev.tags, doc.tags);
+    if (onlyStar) {
+      const star = card.querySelector('.doc-star');
+      if (star) {
+        star.classList.toggle('on', doc.star === true);
+        star.title = doc.star ? '取消星标' : '加星标';
+      }
+      return;
+    }
+
+    // 打开记录（openedAt/openCount）变化：只改卡片下方的元信息与 tooltip
+    const onlyOpened = prev
+      && prev.star === doc.star
+      && prev.title === doc.title
+      && prev.url === doc.url
+      && prev.note === doc.note
+      && prev.folderId === doc.folderId
+      && (prev.openedAt !== doc.openedAt || prev.openCount !== doc.openCount)
+      && sameTags(prev.tags, doc.tags);
+    if (onlyOpened) {
+      card.title = cardTooltip(doc);
+      const meta = card.querySelector('.doc-meta');
+      if (meta) meta.textContent = cardMeta(doc).join(' · ');
+      return;
+    }
+
     card.replaceWith(docCard(doc));
   }
 
@@ -2189,7 +2253,8 @@
     addDocDialog,
     newFolderDialog,
     exportEncryptedDialog,
-    importEncryptedDialog,    resetDialog,
+    importEncryptedDialog,
+    resetDialog,
     vaultEnrollWizard,
     vaultTokensDialog,
     vaultDisableDialog,
