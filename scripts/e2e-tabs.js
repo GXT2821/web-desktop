@@ -136,11 +136,8 @@ async function targets() {
   return res.json();
 }
 
-async function connect(match) {
-  const list = await targets();
-  const page = list.find((t) => t.type === 'page' && t.url.includes(match));
-  if (!page) throw new Error(`no target: ${match}`);
-  const ws = new WebSocket(page.webSocketDebuggerUrl);
+async function connectTo(target) {
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
   sockets.add(ws);
   await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
   let seq = 0;
@@ -159,7 +156,7 @@ async function connect(match) {
       else if (m.result && m.result.exceptionDetails) {
         const d = m.result.exceptionDetails;
         p.reject(new Error(`page: ${(d.exception && d.exception.description) || d.text}`));
-      } else p.resolve(m.result ? m.result.result.value : null);
+      } else p.resolve(m.result && m.result.result ? m.result.result.value : null);
     }
   };
   const evaluate = (expression) => new Promise((resolve, reject) => {
@@ -171,8 +168,27 @@ async function connect(match) {
     pending.set(id, { resolve, reject, timer });
     ws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, returnByValue: true, awaitPromise: true } }));
   });
-  return { ws, evaluate };
+  // 通用 CDP 调用（快捷键注入等）
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`${method} timeout`));
+    }, 15000);
+    pending.set(id, { resolve, reject, timer });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  return { ws, evaluate, send };
 }
+
+async function connect(match) {
+  const list = await targets();
+  const page = list.find((t) => t.type === 'page' && t.url.includes(match));
+  if (!page) throw new Error(`no target: ${match}`);
+  return connectTo(page);
+}
+
+const IS_MAC = process.platform === 'darwin';
 
 async function waitFor(fn, timeout = 25000, step = 150) {
   const end = Date.now() + timeout;
@@ -193,7 +209,13 @@ async function waitFor(fn, timeout = 25000, step = 150) {
 
 async function launch() {
   const electronBin = require('electron');
-  const env = { ...process.env, DOCVAULT_DATA_DIR: DATA, DOCVAULT_VIEW_MODE: MODE };
+  const env = {
+    ...process.env,
+    DOCVAULT_DATA_DIR: DATA,
+    DOCVAULT_VIEW_MODE: MODE,
+    // 只在 e2e 里打开按键注入通道（主进程据此注册 view:test-key）
+    DOCVAULT_E2E_HOOKS: '1',
+  };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.DOCVAULT_LAUNCH_ARGS;
   const args = ['.', `--remote-debugging-port=${PORT_CDP}`];
@@ -325,6 +347,34 @@ async function main() {
     })`), 8000);
     if (!resumed) throw new Error('弹窗关闭后原生视图没有恢复');
     log('弹窗遮挡处理：视图隐藏/恢复 ✓');
+  }
+
+  // 8. 应用级快捷键（焦点在网页视图里）：Cmd/Ctrl+W 关标签、Cmd/Ctrl+1 回文档库
+  if (MODE === 'wcv') {
+    // 焦点在原生视图里时，Cmd/Ctrl+W、Cmd/Ctrl+1 必须仍然生效。
+    // 注入方式：主进程 webContents.sendInputEvent（DOCVAULT_E2E_HOOKS=1 时才开这个通道），
+    // 与真实按键同一条 before-input-event → bindGuestShortcuts → 渲染层 链路。
+    // 不用 CDP Input.dispatchKeyEvent：实测它到不了 before-input-event（只有 keyUp 能过）。
+    const tabsBeforeShortcut = await shell.evaluate(`${TAB_COUNT}`);
+    const mod = IS_MAC ? 'meta' : 'control';
+
+    // 先确认焦点视图是网页（Cmd+1 会切回文档库，必须从网页标签出发才有意义）
+    await shell.evaluate(`document.querySelectorAll('.tab:not(.tab-fixed)')[0].click()`);
+    await waitLoaded(shell, baseUrl);
+    const keyResult = await shell.evaluate(`window.api.viewTestKey('1', [${JSON.stringify(mod)}])`);
+    if (!keyResult || keyResult.ok !== true) throw new Error(`按键注入失败：${JSON.stringify(keyResult)}`);
+    await waitFor(
+      () => shell.evaluate(`document.querySelector('.tab-fixed').classList.contains('active')`),
+      10000
+    );
+    log(`快捷键 ${IS_MAC ? 'Cmd' : 'Ctrl'}+1 → 切回文档库标签 ✓`);
+
+    // Cmd/Ctrl+W 关闭当前标签
+    await shell.evaluate(`document.querySelectorAll('.tab:not(.tab-fixed)')[0].click()`);
+    await waitLoaded(shell, baseUrl);
+    await shell.evaluate(`window.api.viewTestKey('w', [${JSON.stringify(mod)}])`);
+    await waitFor(() => shell.evaluate(`${TAB_COUNT} === ${tabsBeforeShortcut - 1}`), 10000);
+    log(`快捷键 ${IS_MAC ? 'Cmd' : 'Ctrl'}+W → 关闭当前标签（${tabsBeforeShortcut} → ${tabsBeforeShortcut - 1}）✓`);
   }
 
   log('标签生命周期 E2E 全部通过 ✅');

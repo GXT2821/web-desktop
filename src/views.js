@@ -20,10 +20,8 @@ const { WebContentsView } = require('electron');
 const { buildCleanUA } = require('./user-agent');
 const { bindGuestShortcuts } = require('./shortcuts');
 
-// 同时存活的视图上限（与渲染层 MAX_LIVE_WEBVIEWS 一致，这里作为兜底上限）
+// 同时存活的视图上限（与渲染层 MAX_LIVE_WEBVIEWS 一致，作为主进程侧兜底）
 const MAX_LIVE_VIEWS = 6;
-// 硬上限：渲染层异常时不至于把内存吃光
-const HARD_CAP = 10;
 
 function normalizeRect(rect) {
   if (!rect || typeof rect !== 'object') return null;
@@ -52,7 +50,7 @@ class ViewManager {
     this.pendingBounds = null;
   }
 
-  #newView() {
+  #newView(win) {
     const view = new WebContentsView({
       webPreferences: {
         contextIsolation: true,
@@ -78,6 +76,10 @@ class ViewManager {
       if (!this.isOpenable(url)) event.preventDefault();
     });
     wc.on('before-input-event', (event, input) => this.bindDevtools(wc, event, input));
+    // 与 <webview> 路径等价的应用级快捷键（Cmd/Ctrl + W/R/N/1-9）：
+    // 焦点在原生视图里时事件不会冒泡到外壳窗口，必须在这里转回渲染层。
+    // 复用 src/shortcuts.js 的同一份规则（含"F 留给网页自己"的例外），不重复实现。
+    bindGuestShortcuts(win, wc);
     return view;
   }
 
@@ -104,7 +106,7 @@ class ViewManager {
     if (!this.isOpenable(url)) throw new Error('只支持 http/https 链接');
     let entry = this.views.get(tabId);
     if (!entry) {
-      const view = this.#newView();
+      const view = this.#newView(win);
       entry = { view, win, lastActiveAt: Date.now(), attached: false };
       this.views.set(tabId, entry);
       this.#wireEvents(tabId, view);
@@ -227,6 +229,22 @@ class ViewManager {
     }
   }
 
+  // 测试专用：向当前激活的原生视图注入一次按键，用来验证"焦点在网页里也能用应用快捷键"。
+  // 只用 webContents.sendInputEvent（与真实按键同一条 before-input-event 路径）；
+  // 由 main.js 在 DOCVAULT_E2E_HOOKS=1 时才注册 IPC，正常运行不可达。
+  testKey({ key, modifiers = [] } = {}) {
+    const entry = this.activeId ? this.views.get(this.activeId) : null;
+    if (!entry) return { ok: false, reason: 'no-active-view' };
+    const wc = entry.view.webContents;
+    try {
+      wc.sendInputEvent({ type: 'keyDown', keyCode: key, modifiers });
+      wc.sendInputEvent({ type: 'keyUp', keyCode: key, modifiers });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, reason: err.message };
+    }
+  }
+
   // 状态：是否可后退、当前地址、是否已就绪（渲染层工具条用）
   state(tabId) {
     const entry = this.views.get(tabId);
@@ -275,4 +293,4 @@ class ViewManager {
   }
 }
 
-module.exports = { ViewManager, MAX_LIVE_VIEWS, HARD_CAP };
+module.exports = { ViewManager, MAX_LIVE_VIEWS };

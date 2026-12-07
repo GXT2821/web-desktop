@@ -753,6 +753,16 @@ function registerViewIpc() {
   });
   // 存活视图 id（E2E 与"休眠上限"自检用；webview 模式返回空数组）
   handle('view:live', () => (VIEW_MODE === 'wcv' ? views.liveIds() : []));
+
+  // 测试专用按键注入：CDP 的 Input.dispatchKeyEvent 到不了 before-input-event
+  // （实测只有 keyUp 能过），所以 e2e 用 webContents.sendInputEvent 走真实链路。
+  // 只在显式设置 DOCVAULT_E2E_HOOKS=1 时注册，正常运行没有这个通道。
+  if (process.env.DOCVAULT_E2E_HOOKS === '1') {
+    handle('view:test-key', ({ key, modifiers } = {}) => {
+      if (VIEW_MODE !== 'wcv') throw new Error('当前不是 WebContentsView 模式');
+      return views.testKey({ key, modifiers: Array.isArray(modifiers) ? modifiers : [] });
+    });
+  }
 }
 
 // ---------- 保险库：生命周期 ----------

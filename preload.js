@@ -83,6 +83,8 @@ contextBridge.exposeInMainWorld('api', {
   viewCommand: (id, cmd) => call('view:command', { id, cmd }),
   viewState: (id) => call('view:state', { id }),
   viewLive: () => call('view:live'),
+  // 测试专用（主进程仅在 DOCVAULT_E2E_HOOKS=1 时注册；正常运行时调用会失败）
+  viewTestKey: (key, modifiers) => call('view:test-key', { key, modifiers }),
   onViewEvent: (callback) => {
     ipcRenderer.on('view:event', (_event, payload) => callback(payload));
   },
