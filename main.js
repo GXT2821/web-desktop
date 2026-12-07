@@ -478,6 +478,9 @@ function registerSessionIpc() {
 // ---------- IPC ----------
 function registerIpc() {
   const snapshot = () => store.snapshot();
+  // 单文档增量：结构没变（没新增/删除），只需把这一条推给渲染层做局部更新，
+  // 省掉整库深拷贝 + IPC 序列化 + 渲染层全量重绘（见 src/library.js absorb）。
+  const docDelta = (doc) => ({ delta: true, doc });
 
   handle('library:get', () => snapshot());
   handle('library:info', () => ({
@@ -495,8 +498,7 @@ function registerIpc() {
     return snapshot();
   });
   handle('doc:update', ({ id, patch } = {}) => {
-    store.updateDoc(id, patch || {});
-    return snapshot();
+    return docDelta(store.updateDoc(id, patch || {}));
   });
   handle('doc:delete', ({ id } = {}) => {
     store.deleteDoc(id);
@@ -510,12 +512,12 @@ function registerIpc() {
     const now = Date.now();
     const persist = now - (lastTouchAt.get(id) || 0) >= TOUCH_MERGE_MS;
     lastTouchAt.set(id, now);
-    store.touchDoc(id, { persist });
-    return snapshot();
+    const doc = store.touchDoc(id, { persist });
+    // 文档可能刚被删掉：此时回整库快照，让渲染层照常整体校正
+    return doc ? docDelta(doc) : snapshot();
   });
   handle('doc:auto-title', ({ id, title } = {}) => {
-    store.updateDoc(id, { autoTitle: title });
-    return snapshot();
+    return docDelta(store.updateDoc(id, { autoTitle: title }));
   });
 
   handle('folder:add', ({ name, parentId } = {}) => {

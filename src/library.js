@@ -172,39 +172,116 @@
   let hooks = {};
   let dom = {};
 
-  // ==================== 数据查询 ====================
-  const docsById = () => new Map(state.lib.docs.map((d) => [d.id, d]));
-  const folderById = (id) => state.lib.folders.find((f) => f.id === id) || null;
+  // ==================== 数据查询（全部走预建索引） ====================
+  // 索引在 absorb/init 时一次性重建（O(N) 单遍），之后所有渲染路径只做 O(1) 查表：
+  // - byId/folderById/childrenOf：id 直查与文件夹树
+  // - counts/starDocs/recentDocs/unfiledDocs：侧栏四个视图的计数与列表
+  // - docsByFolder：文件夹视图计数（配合 scopeCache 免每次 BFS）
+  // - tagCounts：标签云（名称+计数）
+  // - scopeCache：folderId → 子孙 id Set（懒建，absorb 时整体作废）
+  // - haystacks：docId → 预拼好的小写检索串（搜索用，见 matchesQuery）
+  function buildIndex(lib) {
+    const byId = new Map();
+    const folderById = new Map();
+    const childrenOf = new Map(); // (parentId|null) → folder[]（已按名称排序）
+    const docsByFolder = new Map(); // folderId → doc[]
+    const tagCounts = new Map(); // lowerTag → { name, count }
+    const counts = { all: lib.docs.length, star: 0, recent: 0, unfiled: 0 };
+    const starDocs = [];
+    const recentDocs = [];
+    const unfiledDocs = [];
+    const haystacks = new Map();
 
-  function childFolders(parentId) {
-    return state.lib.folders
-      .filter((f) => (f.parentId || null) === (parentId || null))
-      .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
+    for (const folder of lib.folders) {
+      folderById.set(folder.id, folder);
+      const pid = folder.parentId || null;
+      let siblings = childrenOf.get(pid);
+      if (!siblings) childrenOf.set(pid, (siblings = []));
+      siblings.push(folder);
+    }
+    for (const siblings of childrenOf.values()) {
+      siblings.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
+    }
+
+    for (const doc of lib.docs) {
+      byId.set(doc.id, doc);
+      if (doc.star) {
+        counts.star += 1;
+        starDocs.push(doc);
+      }
+      if (doc.openedAt) {
+        counts.recent += 1;
+        recentDocs.push(doc);
+      }
+      if (!doc.folderId) {
+        counts.unfiled += 1;
+        unfiledDocs.push(doc);
+      } else {
+        let list = docsByFolder.get(doc.folderId);
+        if (!list) docsByFolder.set(doc.folderId, (list = []));
+        list.push(doc);
+      }
+      for (const tag of doc.tags) {
+        const key = tag.toLowerCase();
+        const entry = tagCounts.get(key) || { name: tag, count: 0 };
+        entry.count += 1;
+        tagCounts.set(key, entry);
+      }
+      // 每条文档只在重建索引时拼一次检索串（P1-2 搜索直接查表，不再逐击键全量拼串）
+      haystacks.set(doc.id, `${doc.title}\n${doc.url}\n${doc.note}\n${doc.tags.join(' ')}`.toLowerCase());
+    }
+
+    return {
+      byId,
+      folderById,
+      childrenOf,
+      docsByFolder,
+      tagCounts,
+      counts,
+      starDocs,
+      recentDocs,
+      unfiledDocs,
+      haystacks,
+      scopeCache: new Map(),
+    };
   }
 
-  // 文件夹及其所有子孙的 id（父文件夹视图包含子文件夹内容）
+  let index = buildIndex(state.lib);
+
+  const docsById = () => index.byId;
+  const folderById = (id) => index.folderById.get(id) || null;
+
+  function childFolders(parentId) {
+    return index.childrenOf.get(parentId || null) || [];
+  }
+
+  // 文件夹及其所有子孙的 id（父文件夹视图包含子文件夹内容）。
+  // 结果按 folderId 缓存；用 Set 判重（旧实现 frontier.includes 是 O(F²)）。
   function folderScope(folderId) {
+    const cached = index.scopeCache.get(folderId);
+    if (cached) return cached;
     const ids = new Set([folderId]);
     let frontier = [folderId];
     while (frontier.length) {
-      frontier = state.lib.folders.filter((f) => frontier.includes(f.parentId)).map((f) => f.id);
-      frontier = frontier.filter((id) => !ids.has(id));
-      frontier.forEach((id) => ids.add(id));
+      const next = [];
+      for (const id of frontier) {
+        for (const child of index.childrenOf.get(id) || []) {
+          if (!ids.has(child.id)) {
+            ids.add(child.id);
+            next.push(child.id);
+          }
+        }
+      }
+      frontier = next;
     }
+    index.scopeCache.set(folderId, ids);
     return ids;
   }
 
   function allTags() {
-    const counter = new Map();
-    for (const doc of state.lib.docs) {
-      for (const tag of doc.tags) {
-        const key = tag.toLowerCase();
-        const entry = counter.get(key) || { name: tag, count: 0 };
-        entry.count += 1;
-        counter.set(key, entry);
-      }
-    }
-    return [...counter.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-Hans-CN'));
+    return [...index.tagCounts.values()].sort(
+      (a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-Hans-CN')
+    );
   }
 
   function matchesQuery(doc, query) {
@@ -226,14 +303,19 @@
 
   function baseDocs() {
     const { type, id } = state.view;
-    if (type === 'star') return state.lib.docs.filter((d) => d.star);
-    if (type === 'recent') return state.lib.docs.filter((d) => d.openedAt);
-    if (type === 'unfiled') return state.lib.docs.filter((d) => !d.folderId);
+    if (type === 'star') return index.starDocs;
+    if (type === 'recent') return index.recentDocs;
+    if (type === 'unfiled') return index.unfiledDocs;
     if (type === 'folder') {
       const scope = folderScope(id);
-      return state.lib.docs.filter((d) => d.folderId && scope.has(d.folderId));
+      const out = [];
+      for (const fid of scope) {
+        const list = index.docsByFolder.get(fid);
+        if (list) out.push(...list);
+      }
+      return out;
     }
-    return state.lib.docs.slice();
+    return state.lib.docs;
   }
 
   function visibleDocs() {
@@ -270,12 +352,12 @@
 
   // ==================== 渲染：侧栏 ====================
   function renderSidenav() {
-    const docs = state.lib.docs;
+    const counts = index.counts;
     const items = [
-      { type: 'all', label: '全部文档', icon: 'book-open', count: docs.length },
-      { type: 'star', label: '星标', icon: 'star', count: docs.filter((d) => d.star).length },
-      { type: 'recent', label: '最近打开', icon: 'clock', count: docs.filter((d) => d.openedAt).length },
-      { type: 'unfiled', label: '未分类', icon: 'inbox', count: docs.filter((d) => !d.folderId).length },
+      { type: 'all', label: '全部文档', icon: 'book-open', count: counts.all },
+      { type: 'star', label: '星标', icon: 'star', count: counts.star },
+      { type: 'recent', label: '最近打开', icon: 'clock', count: counts.recent },
+      { type: 'unfiled', label: '未分类', icon: 'inbox', count: counts.unfiled },
     ];
 
     clear(dom.sidenav);
@@ -309,8 +391,10 @@
   function treeBranch(folder, depth) {
     const children = childFolders(folder.id);
     const collapsed = state.collapsed.has(folder.id);
+    // 计数走索引查表：子孙文件夹的 docsByFolder 长度求和，不再每文件夹全表 filter
     const scope = folderScope(folder.id);
-    const count = state.lib.docs.filter((d) => d.folderId && scope.has(d.folderId)).length;
+    let count = 0;
+    for (const fid of scope) count += (index.docsByFolder.get(fid) || []).length;
     const active = state.view.type === 'folder' && state.view.id === folder.id;
 
     const caret = el('span', { class: `caret${children.length ? '' : ' placeholder'}` });
@@ -664,6 +748,72 @@
     sync();
   }
 
+  // ---------- 列表窗口化（分批渲染） ----------
+  // 卡片是多列网格、高度不定，真·虚拟滚动需要估高+校正，收益/风险比不划算；
+  // 这里采用方案认可的降级实现：首屏一批 + 接近底部时续批（IntersectionObserver），
+  // 任意时刻 DOM 里只有已渲染批次，2000 条库的首次渲染成本从全量 3 万节点降到一批。
+  const LIST_BATCH = 40;
+  const listState = { docs: [], rendered: 0, observer: null, sentinel: null, signature: '' };
+
+  function teardownSentinel() {
+    if (listState.observer) {
+      listState.observer.disconnect();
+      listState.observer = null;
+    }
+    if (listState.sentinel) {
+      listState.sentinel.remove();
+      listState.sentinel = null;
+    }
+  }
+
+  function appendBatch() {
+    const frag = document.createDocumentFragment();
+    const end = Math.min(listState.rendered + LIST_BATCH, listState.docs.length);
+    for (let i = listState.rendered; i < end; i += 1) frag.append(docCard(listState.docs[i]));
+    listState.rendered = end;
+    if (listState.sentinel) dom.docList.insertBefore(frag, listState.sentinel);
+    else dom.docList.append(frag);
+    if (listState.rendered >= listState.docs.length) teardownSentinel();
+  }
+
+  // 哨兵是否仍在（滚动容器 + 预加载余量）视野内：批量追加后哨兵可能依然可见，
+  // 而 IntersectionObserver 只在"交叉状态变化"时回调，所以要在回调里循环补批。
+  function sentinelInView() {
+    const sentinel = listState.sentinel;
+    if (!sentinel) return false;
+    const sr = sentinel.getBoundingClientRect();
+    const root = dom.scrollRoot;
+    const rr = root ? root.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+    return sr.top <= rr.bottom + 1200 && sr.bottom >= rr.top - 1200;
+  }
+
+  function installSentinel() {
+    if (typeof IntersectionObserver !== 'function') {
+      // 观察器不可用的兜底：一次性渲染全部（行为退回旧版）
+      while (listState.rendered < listState.docs.length) appendBatch();
+      return;
+    }
+    const sentinel = el('div', { class: 'list-sentinel', 'aria-hidden': 'true' });
+    dom.docList.append(sentinel);
+    listState.sentinel = sentinel;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        while (listState.rendered < listState.docs.length && sentinelInView()) appendBatch();
+      },
+      { root: dom.scrollRoot || null, rootMargin: '1200px 0px' }
+    );
+    observer.observe(sentinel);
+    listState.observer = observer;
+  }
+
+  function updateListSub(shown, total) {
+    const parts = [`${shown} 条`];
+    if (shown !== total) parts.push(`（共 ${total} 条）`);
+    if (index.counts.recent === 0 && state.lib.docs.length) parts.push('· 点开文档会记录"最近打开"');
+    dom.listSub.textContent = parts.join(' ');
+  }
+
   function renderList() {
     if (state.view.type === 'folder' && !folderById(state.view.id)) state.view = { type: 'all', id: null };
 
@@ -672,10 +822,7 @@
 
     syncSortMenu();
     dom.listTitle.textContent = viewTitle();
-    const parts = [`${docs.length} 条`];
-    if (docs.length !== total) parts.push(`（共 ${total} 条）`);
-    if (!state.lib.docs.some((d) => d.openedAt) && state.lib.docs.length) parts.push('· 点开文档会记录"最近打开"');
-    dom.listSub.textContent = parts.join(' ');
+    updateListSub(docs.length, total);
 
     // 筛选栏
     const filtering = state.tags.size > 0 || state.query.trim() !== '';
@@ -692,23 +839,29 @@
       dom.filterBar.append(el('button', { class: 'link-btn', type: 'button', text: '清除筛选', onclick: clearFilters }));
     }
 
-    const list = el('div', { class: 'doclist' });
+    listState.docs = docs;
+    listState.rendered = 0;
+    teardownSentinel();
+    // 同一视图/筛选/排序下重绘（常见于星标、删除后的整列表刷新）保留滚动位置，
+    // 换了视图或筛选条件就回到顶部
+    const signature = `${state.view.type}|${state.view.id || ''}|${state.query}|${[...state.tags].sort().join(',')}|${state.sort}`;
+    const keepScroll = signature === listState.signature;
+    listState.signature = signature;
+    const prevScroll = keepScroll && dom.scrollRoot ? dom.scrollRoot.scrollTop : 0;
+    clear(dom.docList);
+
     if (state.lib.docs.length === 0) {
-      clear(dom.docList);
       dom.docList.append(emptyState('还没有收藏任何文档', '把常用的在线文档链接存在这里，就不会随浏览器标签一起丢失。也可以随时用顶部搜索框快速找回。', true));
       return;
     }
     if (docs.length === 0) {
-      clear(dom.docList);
       dom.docList.append(emptyState('没有匹配的文档', '换个关键词，或清除当前的筛选条件。', false));
       return;
     }
-    for (const doc of docs) list.append(docCard(doc));
 
-    const scrollTop = dom.docList.scrollTop;
-    clear(dom.docList);
-    while (list.firstChild) dom.docList.append(list.firstChild);
-    dom.docList.scrollTop = scrollTop;
+    appendBatch();
+    if (listState.rendered < docs.length) installSentinel();
+    if (prevScroll && dom.scrollRoot) dom.scrollRoot.scrollTop = prevScroll;
   }
 
   function emptyState(title, desc, withAdd) {
@@ -1133,10 +1286,95 @@
   }
 
   // ==================== 广播 ====================
-  function absorb(lib) {
-    state.lib = lib;
+  // 主进程的返回有两种形态：
+  //   1) 整库快照（结构变化：新增/删除文档、文件夹、导入、恢复会话）→ 重建索引 + 全量重绘；
+  //   2) 单文档增量 { delta: true, doc }（星标、备注、标题补全、打开计数）→
+  //      只更新这一条的卡片 DOM 与侧栏计数，不重画整张列表。
+  // 无论哪种形态，渲染层都保持与主进程一致：增量的 doc 直接替换进本地库数组。
+  const isDelta = (result) => Boolean(result && result.delta === true && result.doc && result.doc.id);
+
+  function absorb(result) {
+    if (isDelta(result)) {
+      applyDocDelta(result.doc);
+      hooks.onLibrary && hooks.onLibrary(state.lib);
+      return;
+    }
+    state.lib = result;
+    index = buildIndex(result);
     renderAll();
-    hooks.onLibrary && hooks.onLibrary(lib);
+    hooks.onLibrary && hooks.onLibrary(result);
+  }
+
+  // 单个文档变化后，它是否仍属于"当前视图 + 标签筛选 + 搜索"的结果集（不看排序）
+  function docMatchesFilters(doc) {
+    const { type, id } = state.view;
+    if (type === 'star' && !doc.star) return false;
+    if (type === 'recent' && !doc.openedAt) return false;
+    if (type === 'unfiled' && doc.folderId) return false;
+    if (type === 'folder' && !(doc.folderId && folderScope(id).has(doc.folderId))) return false;
+    return matchesTags(doc) && matchesQuery(doc, state.query);
+  }
+
+  // 局部更新：替换本地库里的那一条 → 重建索引（纯内存 O(N)，比 DOM 便宜两个数量级）
+  // → 侧栏/标签/底部计数原地重绘（节点数极少）→ 列表只动受影响的那张卡片。
+  // 只有在"可见性/顺序真的变了"时才退回整列表重排，避免顺序错乱。
+  function applyDocDelta(doc) {
+    const at = state.lib.docs.findIndex((d) => d.id === doc.id);
+    if (at === -1) {
+      // 本地没有这条（理论上不该发生）：保守起见补进去并整体重排，保证界面正确
+      state.lib.docs.unshift(doc);
+      index = buildIndex(state.lib);
+      renderAll();
+      return;
+    }
+    const wasVisible = listState.docs.some((d) => d.id === doc.id);
+    const prev = state.lib.docs[at];
+    state.lib.docs[at] = doc;
+    index = buildIndex(state.lib);
+
+    // 侧栏四个计数与底部统计节点极少，直接重绘；标签云只在标签真的变了时重建，
+    // 文件夹树只在文档所属文件夹变了时重建（打开文档/改备注/加星都不碰这两块）。
+    renderSidenav();
+    renderFoot();
+    if (!prev || !sameTags(prev.tags, doc.tags)) renderTags();
+    if (!prev || prev.folderId !== doc.folderId) renderTree();
+
+    const nowVisible = docMatchesFilters(doc);
+    // 排序依赖"打开时间"时，touch 会改变位置；可见集合没变也要重排
+    const orderChanged = nowVisible && wasVisible && state.sort === 'opened_desc' && doc.openedAt;
+    if (wasVisible !== nowVisible || orderChanged) {
+      renderList();
+      return;
+    }
+    if (!nowVisible) return;
+
+    const pos = listState.docs.findIndex((d) => d.id === doc.id);
+    if (pos === -1) {
+      renderList();
+      return;
+    }
+    listState.docs[pos] = doc;
+    const card = dom.docList.querySelector(`.doc-card[data-id="${cssEscape(doc.id)}"]`);
+    if (!card) {
+      // 这条还没被分批渲染出来：只更新数据，DOM 等滚到它时自然用新数据
+      return;
+    }
+    card.replaceWith(docCard(doc));
+  }
+
+  // CSS.escape 的兜底（id 由主进程生成，只含字母数字下划线，但不要依赖这一点）
+  function cssEscape(value) {
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(value);
+    return String(value).replace(/["\\]/g, '\\$&');
+  }
+
+  // 标签数组是否等价（小写比较，顺序无关）：决定要不要重建标签云
+  function sameTags(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    const left = a.map((t) => t.toLowerCase()).sort();
+    const right = b.map((t) => t.toLowerCase()).sort();
+    return left.every((tag, i) => tag === right[i]);
   }
 
   // ==================== 事件绑定 ====================
@@ -1266,6 +1504,9 @@
       listSub: document.getElementById('listSub'),
       filterBar: document.getElementById('filterBar'),
       docList: document.getElementById('docList'),
+      // 列表的滚动容器：桌面端是 #libraryView（overflow-y:auto），
+      // 窗口化分批用 IntersectionObserver 观察这里
+      scrollRoot: document.getElementById('libraryView'),
       modalRoot: document.getElementById('modalRoot'),
       modalBox: document.getElementById('modalBox'),
       modalBackdrop: document.getElementById('modalBackdrop'),
@@ -1932,6 +2173,7 @@
     try {
       const [lib, info] = await Promise.all([window.api.getLibrary(), window.api.getInfo()]);
       state.lib = lib;
+      index = buildIndex(lib);
       state.info = info;
     } catch (err) {
       toast(`读取本地数据失败：${err.message}`, true);

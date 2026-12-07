@@ -12,7 +12,10 @@ const call = async (channel, payload) => {
 };
 
 contextBridge.exposeInMainWorld('api', {
-  // 数据读写（每次变更都返回整库快照，渲染层据此整体刷新）
+  // 数据读写：
+  //   - 结构变化（addDoc/deleteDoc/文件夹/导入）返回整库快照，渲染层整体校正；
+  //   - 单文档变更（updateDoc/touchDoc/autoTitle）返回 { delta: true, doc }，
+  //     渲染层只更新那一条卡片（见 src/library.js 的 absorb）。
   getLibrary: () => call('library:get'),
   getInfo: () => call('library:info'),
   addDoc: (input) => call('doc:add', input),

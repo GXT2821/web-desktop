@@ -1200,6 +1200,15 @@ svg {
   align-content: start;
 }
 
+/* 列表分批渲染的观察哨兵：横跨整行、不产生可见高度，滚到它附近才追加下一批。
+   网格里不能用 0 高元素（部分浏览器会给它分配一行），所以用 1px + 负外边距抵消。 */
+.list-sentinel {
+  grid-column: 1 / -1;
+  height: 1px;
+  margin-top: -1px;
+  pointer-events: none;
+}
+
 .doc-card {
   display: flex;
   flex-direction: column;
