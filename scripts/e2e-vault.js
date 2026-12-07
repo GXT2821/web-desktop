@@ -159,7 +159,10 @@ async function main() {
     DOCVAULT_TOKEN_DIR: TOKEN_DIR,
   };
   delete env.ELECTRON_RUN_AS_NODE;
-  electronProc = spawn(electronBin, ['.', `--remote-debugging-port=${PORT}`], {
+  // 受限环境（容器 / 无 GPU / 沙箱不可用）可追加启动参数：
+  //   DOCVAULT_LAUNCH_ARGS="--no-sandbox --disable-gpu --in-process-gpu" npm run test:e2e
+  const extraArgs = (process.env.DOCVAULT_LAUNCH_ARGS || '').split(/\s+/).filter(Boolean);
+  electronProc = spawn(electronBin, ['.', `--remote-debugging-port=${PORT}`, ...extraArgs], {
     cwd: path.join(__dirname, '..'),
     env,
     stdio: 'ignore',
