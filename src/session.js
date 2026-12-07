@@ -107,4 +107,63 @@ function createSessionStore({ dataDir, isVaultEnabled, isVaultLocked, codec }) {
   return { save, load, loadPlain, clear, files: { plainFile, encFile } };
 }
 
-module.exports = { createSessionStore, normalize, PLAIN_FILE, ENC_FILE };
+/**
+ * 落盘防抖器：把高频上报合并成一次写盘。
+ * 渲染层每次导航/改标题都会上报会话，逐次同步写盘（U盾时还要整库加密）没有意义；
+ * 主进程用它在 500ms 窗口内合并，并在锁定/退出/改库前 flush。
+ *
+ * @param {object} deps
+ * @param {(state:any) => void} deps.save 真正写盘的动作（内部异常会被吞掉，不影响使用）
+ * @param {number} deps.wait 合并窗口（毫秒）
+ */
+function createDebouncedSaver({ save, wait = 500 }) {
+  let timer = null;
+  let pending = null;
+  let hasPending = false;
+
+  const clear = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  return {
+    // 记下最新状态并挂一个合并窗口；窗口内重复调用只更新时间戳外的内容
+    schedule(state) {
+      pending = state;
+      hasPending = true;
+      if (timer !== null) return;
+      timer = setTimeout(() => {
+        timer = null;
+        this.flush();
+      }, wait);
+    },
+    // 立刻写盘（锁定/退出/改库前必须调用）
+    flush() {
+      clear();
+      if (!hasPending) return false;
+      const state = pending;
+      pending = null;
+      hasPending = false;
+      try {
+        save(state);
+      } catch (err) {
+        console.error(`[session] 保存失败：${err && err.message ? err.message : err}`);
+        return false;
+      }
+      return true;
+    },
+    // 丢弃待写状态（数据即将整体清空时用）
+    cancel() {
+      clear();
+      pending = null;
+      hasPending = false;
+    },
+    get pending() {
+      return hasPending;
+    },
+  };
+}
+
+module.exports = { createSessionStore, createDebouncedSaver, normalize, PLAIN_FILE, ENC_FILE };

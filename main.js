@@ -14,7 +14,7 @@ const transfer = require('./src/transfer');
 const { Downloads } = require('./src/downloads');
 const { Vault } = require('./src/vault');
 const { resetDataDir, listTargets, removeTokenFile } = require('./src/reset');
-const { createSessionStore } = require('./src/session');
+const { createSessionStore, createDebouncedSaver } = require('./src/session');
 const { isIdleLock } = require('./src/idle');
 const softToken = require('./src/token/soft-token');
 const tokenProvider = require('./src/token/provider');
@@ -467,6 +467,32 @@ function exportFilename() {
   return `DocVault-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.json`;
 }
 
+// 会话落盘防抖：网页每次跳转/改标题都会上报一次，逐次同步写盘（U盾时还要整库加密）
+// 纯属浪费。这里合并成 500ms 一次；锁定/退出/改库前必须 flushSessionSave()。
+// 内存里的 sessionTabs 仍然即时更新（锁定时窗口销毁，靠它快速恢复）。
+const SESSION_DEBOUNCE_MS = 500;
+// 真正的写盘动作：sessionStore 在 registerSessionIpc 里创建，这里按需取
+const sessionSaver = createDebouncedSaver({
+  save: (state) => {
+    if (sessionStore) sessionStore.save(state);
+  },
+  wait: SESSION_DEBOUNCE_MS,
+});
+
+function scheduleSessionSave(state) {
+  sessionSaver.schedule(state);
+}
+
+// 把待落盘的会话立刻写下去（锁定/退出/启用停用保护前调用）
+function flushSessionSave() {
+  sessionSaver.flush();
+}
+
+// 数据即将整体清空（重置）时丢弃待落盘的会话，避免定时器在清空后又写回文件
+function cancelSessionSave() {
+  sessionSaver.cancel();
+}
+
 function registerSessionIpc() {
   sessionStore = createSessionStore({
     dataDir: DATA_DIR,
@@ -480,11 +506,7 @@ function registerSessionIpc() {
     const normalized = require('./src/session').normalize(state);
     if (!normalized) return;
     sessionTabs = normalized; // 锁定时窗口会销毁，内存里这份用于快速恢复
-    try {
-      sessionStore.save(normalized); // 落盘：关闭应用再打开也能恢复
-    } catch {
-      /* 落盘失败不影响使用 */
-    }
+    scheduleSessionSave(normalized); // 落盘防抖合并，见 flushSessionSave
   });
 
   // 与其它通道保持同样的 { ok, data } 返回形状（preload 的 call() 依赖它）。
@@ -760,6 +782,8 @@ function doLock(reason) {
       console.error(`[vault] 锁定前落盘失败：${err.message}`);
     }
   }
+  // 会话同样是隐私数据：必须在清 DEK 之前落盘（U盾模式下要用内存里的密钥加密）
+  flushSessionSave();
   for (const entry of downloads.snapshot()) {
     if (entry.state === 'progressing') downloads.cancel(entry.id);
   }
@@ -953,6 +977,8 @@ function registerVaultIpc() {
     const result = await vault.enroll({ tokenPath: usedPath, pin: free ? '' : pin, library: store.data });
     // 会话（最近打开的标签页）也要跟着迁移：先读明文，再以上面的 DEK 写成 session.enc，
     // 最后 wipe 掉 session.json。之前只迁了 library，明文会话会一直留到下次切标签。
+    // 先 flush 防抖中的会话，否则迁移过去的会是旧一轮标签。
+    flushSessionSave();
     const pendingSession = sessionStore ? sessionStore.loadPlain() : null;
     if (pendingSession) sessionStore.save(pendingSession);
     // 作废旧明文 store 的防抖调度：wipe 之后若旧定时器再触发，会把明文 library.json 重建出来
@@ -985,6 +1011,7 @@ function registerVaultIpc() {
     if (vault.isEnabled() && vault.isLocked()) throw new Error('请先解锁后再重置');
     // 数据马上要整体清空：作废防抖调度，防止旧定时器在删除后把 library.json/enc 重建出来
     if (store) store.cancelScheduledSave();
+    cancelSessionSave();
     for (const entry of downloads.snapshot()) {
       if (entry.state === 'progressing') downloads.cancel(entry.id);
     }
@@ -1019,6 +1046,7 @@ function registerVaultIpc() {
     // 停用前先记下"本机正在用的那枚令牌"——停用后 vault.json 就没了，不能再查
     const tokenInfo = vault.boundTokenInfo();
     // 停用前先把加密会话读出来（解锁态才读得到），停用后以明文写回
+    flushSessionSave();
     const pendingSession = sessionStore ? sessionStore.load() : null;
     // vault.disable 从磁盘上的 library.enc 解码出要转明文的数据：
     // 必须先把防抖窗口里的变更 flush 进密文，否则最近 300ms 的编辑会在停用后丢失
@@ -1373,5 +1401,6 @@ if (!gotLock) {
         console.error(`[store] 退出前落盘失败：${err.message}`);
       }
     }
+    flushSessionSave();
   });
 }
